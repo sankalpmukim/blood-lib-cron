@@ -12,16 +12,17 @@ clock, so the same call always returns the same run.
 
 Blood derives the dependency name from the repository name, and `blood-lib-cron` is not a valid
 Blood package identifier because of its hyphens. Pass `--name cron` to use the package's manifest
-name:
+name. The zone helpers read system zoneinfo and the `TZ` environment variable, so grant the `cron`
+dependency `.Fs` and `.Env`:
 
 ```sh
-blood pkg add github:sankalpmukim/blood-lib-cron@v0.1.0 --name cron
+blood pkg add github:sankalpmukim/blood-lib-cron@v0.1.0 --name cron --caps Fs,Env
 blood pkg lock
 ```
 
-The `time` dependency used for TZif rules needs filesystem access, so `blood pkg add` reports a
-transitive capability grant and exits without changing files until it is present. Add this to
-`package.blood` (or `workspace.blood` when using a workspace), then run the commands above:
+The `time` dependency used for TZif rules also needs filesystem access. That transitive dependency
+requires a grant, so add this to `package.blood` (or `workspace.blood` when using a workspace)
+before running `blood pkg add`:
 
 ```blood
 grants: [
