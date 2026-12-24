@@ -2,12 +2,12 @@
 /// evaluates each with this package, and reports every case where the two differ. The exit status is
 /// 1 when any does.
 ///
-///   bun diff/cases.ts && blood build cron_diff.main -o diff/runner && diff/runner diff/expected.tsv
-namespace cron_diff
+///   bun diff/cases.ts && blood build cron.diff.main -o diff/runner && diff/runner diff/expected.tsv
+namespace cron.diff
 
 /// Appends `s` with the escapes the case file uses, so that messages with tabs and newlines
 /// compare as one line of text.
-fn push_escaped(mut out: str, s: str) {
+priv fn push_escaped(mut out: str, s: str) {
     let b: [u8] = s
     let i: u64 = 0
     while i < b.len() {
@@ -40,7 +40,7 @@ fn push_escaped(mut out: str, s: str) {
 }
 
 /// `s` with the escapes undone.
-fn unescaped(s: str) -> str {
+priv fn unescaped(s: str) -> str {
     let b: [u8] = s
     let out = ""
     let i: u64 = 0
@@ -71,7 +71,7 @@ fn unescaped(s: str) -> str {
 }
 
 /// The zone a case names: `sys`, `utc`, `fixed:<minutes>`, `spec:<luxon zone string>` or an IANA name.
-fn zone_for(spec: str) -> Result<cron.Zone, cron.Error> needs { std.sys.Fs, std.sys.Env } {
+priv fn zone_for(spec: str) -> Result<cron.Zone, cron.Error> needs { std.sys.Fs, std.sys.Env } {
     try {
         if spec == "sys" {
             .Ok(cron.Zone.system()?)
@@ -99,7 +99,7 @@ struct Case {
 
 /// What this package answers for one case, in the case file's format: `OK` and a value, or `ERR`
 /// and the message.
-fn evaluate(case: Case) -> str needs { std.sys.Fs, std.sys.Env } {
+priv fn evaluate(case: Case) -> str needs { std.sys.Fs, std.sys.Env } {
     let zone = match move zone_for(case.zone_spec) {
         .Ok(zone) => zone,
         .Err(_) => return "ERR\tInvalid timezone.",
@@ -127,7 +127,7 @@ fn evaluate(case: Case) -> str needs { std.sys.Fs, std.sys.Env } {
     result
 }
 
-fn sys_marked(message: str, zone: cron.Zone) -> str {
+priv fn sys_marked(message: str, zone: cron.Zone) -> str {
     if cron.Zone.name(zone) is .Some(name) {
         message.replace("Time Zone: $name -", "Time Zone: <sys> -")
     } else {

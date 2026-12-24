@@ -11,7 +11,7 @@ cases=${CRON_CASES:-diff/expected.tsv}
 runtime=${CRON_RUNTIME:-bun}
 
 "$runtime" diff/cases.ts "$cases"
-blood build cron_diff.main -o diff/runner
+blood build cron.diff.main -o diff/runner
 if ./diff/runner "$cases" > diff/last-run.txt; then
     cat diff/last-run.txt
 else
