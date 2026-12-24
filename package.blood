@@ -1,0 +1,5 @@
+Package {
+    name: "cron"
+    version: "0.1.0"
+    deps: [Dep { name: "time", source: .Blood, caps: [.Fs] }]
+}

@@ -1,0 +1,11 @@
+/.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/diff/runner
+/diff/expected.tsv
+/diff/last-run.txt
