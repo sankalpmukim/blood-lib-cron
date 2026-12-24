@@ -1,0 +1,222 @@
+/// Parsing tests: the grammar, the quirks of `CronTime._parse`, and the messages it raises. Every
+/// expectation is an output of `cron` 4.4.0.
+namespace cron
+
+priv fn shown(expr: str) -> str {
+    try {
+        Schedule.parse(expr)?.to_string()
+    } catch {
+        e => "THROWS ${Error.message(e)}",
+    }
+}
+
+priv fn message(expr: str) -> str {
+    try {
+        let _ = Schedule.parse(expr)?
+        ""
+    } catch {
+        e => Error.message(e),
+    }
+}
+
+test "presets expand, ignore ASCII case, and must be the whole expression" {
+    assert shown("@yearly") == "0 0 0 1 1 *"
+    assert shown("@monthly") == "0 0 0 1 * *"
+    assert shown("@weekly") == "0 0 0 * * 0"
+    assert shown("@DAILY") == "0 0 0 * * *"
+    assert shown("@hourly") == "0 0 * * * *"
+    assert shown("@minutely") == "0 * * * * *"
+    assert shown("@secondly") == "* * * * * *"
+    assert shown("@weekends") == "0 0 0 * * 0,6"
+    assert shown("@weekdays") == "0 0 0 * * 1,2,3,4,5"
+    assert message(" @daily ") == "Unknown alias: dai"
+    assert message("@reboot") == "Unknown alias: reb"
+    assert message("@annually") == "Unknown alias: ann"
+    assert Schedule.parse("@daily")?.source() == "@daily"
+}
+
+test "five fields leave the second at zero and six fill it" {
+    assert shown("* * * * *") == "0 * * * * *"
+    assert shown("0 9 * * *") == "0 0 9 * * *"
+    assert shown("* * * * * *") == "* * * * * *"
+    assert shown("1 2 3 4 5 6") == "1 2 3 4 5 6"
+    assert shown("0  0  12  *  *  *") == "0 0 12 * * *"
+    assert shown("0\t0\t12\t*\t*") == "0 0 0 12 * *"
+    assert shown(" 0 0 12 * * ") == "0 0 0 12 * *"
+    // Unicode whitespace separates fields too.
+    assert shown("0\u{00a0}0\u{00a0}12\u{00a0}*\u{00a0}*") == "0 0 0 12 * *"
+    assert shown("0 0 12 * *\u{3000}") == "0 0 0 12 * *"
+    assert message("1") == "Too few fields"
+    assert message("1 2 3 4") == "Too few fields"
+    assert message("0 0 0 *") == "Too few fields"
+    assert message("0 0 0 * *") == "Field value (0) is out of range"
+    assert message("") == "Too few fields"
+    assert message("   ") == "Too few fields"
+    assert message("0 0 0 * * * *") == "Too many fields"
+    // The count is checked after the names.
+    assert message("a b c d e f g") == "Unknown alias: a"
+}
+
+test "a leading wildcard is the whole range and digits after it join the range's end" {
+    assert shown("*/5 * * * *") == "0 0,5,10,15,20,25,30,35,40,45,50,55 * * * *"
+    assert shown("*/1 * * * *") == "0 * * * * *"
+    assert shown("*/60 * * * *") == "0 0 * * * *"
+    assert shown("*/59 * * * *") == "0 0,59 * * * *"
+    assert shown("*,* * * * *") == "0 * * * * *"
+    assert message("*5 * * * *") == "Field value (0-595) is out of range"
+    assert message("** * * * *") == "Field (minute) cannot be parsed"
+    assert message("*/sun * * * *") == "Field (minute) has a step of zero"
+    assert message("5-* * * * *") == "Field (5-*) has an invalid wildcard expression"
+    assert message("sun-* * * * *") == "Field (0-*) has an invalid wildcard expression"
+}
+
+test "a step without a range runs to the field's top" {
+    assert shown("5/15 * * * *") == "0 5,20,35,50 * * * *"
+    assert shown("5/1 * * * *") == "0 5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59 * * * *"
+    assert shown("1-5/2 * * * *") == "0 1,3,5 * * * *"
+    assert shown("5-5 * * * *") == "0 5 * * * *"
+    assert shown("1-1 * * * *") == "0 1 * * * *"
+    // A step past the field selects the first value alone.
+    assert shown("1/99999999999999999999 * * * *") == "0 1 * * * *"
+    assert shown("*/9999999999999999999 * * * *") == "0 0 * * * *"
+    assert message("1-5/0 * * * *") == "Field (minute) has a step of zero"
+    assert message("60-70/0 * * * *") == "Field (minute) has a step of zero"
+}
+
+test "ranges are closed and checked before their values" {
+    assert shown("1-7 * * * *") == "0 1,2,3,4,5,6,7 * * * *"
+    assert shown("0-59/2 * * * *") == "0 0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,40,42,44,46,48,50,52,54,56,58 * * * *"
+    assert message("5-1 * * * *") == "Field (minute) has an invalid range"
+    assert message("1-0/2 * * * *") == "Field (minute) has an invalid range"
+    assert message("* * * * 7-6") == "Field (dayOfWeek) has an invalid range"
+    assert message("60 * * * *") == "Field value (60) is out of range"
+    assert message("* 24 * * *") == "Field value (24) is out of range"
+    assert message("* * 32 * *") == "Field value (32) is out of range"
+    assert message("* * * 13 *") == "Field value (13) is out of range"
+    assert message("* * * * 8") == "Field value (8) is out of range"
+    assert message("* * * 0 *") == "Field value (0) is out of range"
+    assert message("* * * 00 *") == "Field value (00) is out of range"
+    assert message("99999999999999999999 * * * *") == "Field value (99999999999999999999) is out of range"
+    assert shown("00000000000000000000000000005 * * * *") == "0 5 * * * *"
+    assert shown("007 * * * *") == "0 7 * * * *"
+}
+
+test "month and weekday names are three letters, in any case, wherever a number goes" {
+    assert shown("sun * * * *") == "0 0 * * * *"
+    assert shown("SUN * * * *") == "0 0 * * * *"
+    assert shown("jAn * * * *") == "0 1 * * * *"
+    assert shown("mon-fri * * * *") == "0 1,2,3,4,5 * * * *"
+    assert shown("jan-mar * * * *") == "0 1,2,3 * * * *"
+    assert shown("jan,mar * * * *") == "0 1,3 * * * *"
+    assert shown("* * * jan *") == "0 * * * 1 *"
+    assert shown("* * * 3-jun *") == "0 * * * 3,4,5,6 *"
+    assert shown("* * * * sun-sat") == "0 * * * * *"
+    assert shown("* * * * * 1-5,7") == "* * * * * *"
+    // A name's number joins the digits next to it.
+    assert shown("jan 1 * * *") == "0 1 1 * * *"
+    assert shown("* * * * sunmon") == "0 * * * * 1"
+    assert shown("janfeb * * * *") == "0 12 * * * *"
+    // Longer runs are cut three letters at a time.
+    assert message("sunday * * * *") == "Unknown alias: day"
+    assert message("january * * * *") == "Unknown alias: uar"
+    assert message("mond * * * *") == "Unknown alias: d"
+    assert message("sept * * * *") == "Unknown alias: t"
+    assert message("tues * * * *") == "Unknown alias: s"
+    assert message("mo * * * *") == "Unknown alias: mo"
+    assert message("m * * * *") == "Unknown alias: m"
+    assert message("1e1 * * * *") == "Unknown alias: e"
+    assert message("0x1 * * * *") == "Unknown alias: x"
+    assert message("not a cron") == "Unknown alias: not"
+    assert message("%%%invalid%%%") == "Unknown alias: inv"
+    assert message("0 0 L * *") == "Unknown alias: l"
+}
+
+test "the letters JavaScript lowercases to ASCII count as those letters" {
+    // U+212A KELVIN SIGN lowercases to "k".
+    assert message("\u{212a} * * * *") == "Unknown alias: k"
+    assert message("a\u{212a} * * * *") == "Unknown alias: ak"
+    // U+0130 lowercases to "i" plus a combining mark, so its "i" joins the run before it.
+    assert message("\u{0130} * * * *") == "Unknown alias: i"
+    assert message("a\u{0130} * * * *") == "Unknown alias: ai"
+    assert message("jan\u{0130} * * * *") == "Unknown alias: i"
+    assert message("\u{0130}jan * * * *") == "Unknown alias: i"
+    // U+017F LATIN SMALL LETTER LONG S is already lowercase, so it is not a letter to `[a-z]`.
+    assert message("\u{017f}un * * * *") == "Unknown alias: un"
+    assert message("ja\u{017f} * * * *") == "Unknown alias: ja"
+    // Other non-ASCII letters split runs or end them.
+    assert message("é * * * *") == "Field (minute) cannot be parsed"
+    assert message("su\u{0144} * * * *") == "Unknown alias: su"
+    assert message("\u{212b} * * * *") == "Field (minute) cannot be parsed"
+    assert message("\u{ff11} * * * *") == "Field (minute) cannot be parsed"
+}
+
+test "7 is Sunday and folds into 0" {
+    assert shown("* * * * 7") == "0 * * * * 0"
+    assert shown("* * * * 7-7") == "0 * * * * 0"
+    assert shown("* * * * 0,7") == "0 * * * * 0"
+    assert shown("* * * * 7,1") == "0 * * * * 0,1"
+    assert shown("* * * * 5-7/2") == "0 * * * * 0,5"
+    assert shown("* * * * 0-7/3") == "0 * * * * 0,3,6"
+    assert shown("* * * * 7/2") == "0 * * * * 0"
+    assert shown("* * * * 6-7") == "0 * * * * 0,6"
+    assert shown("* * * * 1,7") == "0 * * * * 0,1"
+}
+
+test "a comma always ends a piece, even the last one" {
+    assert message("1, * * * *") == "Field (minute) cannot be parsed"
+    assert message(",1 * * * *") == "Field (minute) cannot be parsed"
+    assert message("1,,2 * * * *") == "Field (minute) cannot be parsed"
+    assert shown("1,*/2 * * * *") == "0 0,1,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,40,42,44,46,48,50,52,54,56,58 * * * *"
+    assert shown("1-2,3-4/2 * * * *") == "0 1,2,3 * * * *"
+}
+
+test "nothing beyond the grammar parses" {
+    for bad in ["1-2-3 * * * *", "1/2/3 * * * *", "1--3 * * * *", "-1 * * * *", "1- * * * *", "/2 * * * *",
+        "1/ * * * *", "1-/2 * * * *", "1.5 * * * *", "+1 * * * *", "*/* * * * *", "*-5 * * * *", "? * * * *",
+        "* * * * *-jun", "* * * * jun-", "* * * * mon-sun", "* * * * sat-sun", "* * * * fri-mon"] {
+        assert message(bad).starts_with("Field (")
+    }
+    assert message("0 0 15W * *") == "Unknown alias: w"
+    assert message("0 0 * * 5#3") == "Field (dayOfWeek) cannot be parsed"
+    assert message("0 0 12 1 jan-feb 2027") == "Field value (2027) is out of range"
+    assert message("0 0 12 * * * 2027") == "Too many fields"
+}
+
+test "a day no year has parses" {
+    assert shown("0 0 31 2 *") == "0 0 0 31 2 *"
+    assert shown("0 0 31 4 *") == "0 0 0 31 4 *"
+    assert shown("0 0 29 2 *") == "0 0 0 29 2 *"
+    assert shown("59 59 23 31 12 *") == "59 59 23 31 12 *"
+}
+
+test "to_string marks a field full one value below its limit" {
+    // `_hasAll` stops short of the field's last value, so these print as `*`.
+    assert shown("* 0-58 * * * *") == "* * * * * *"
+    assert shown("0-58 * * * * *") == "* * * * * *"
+    assert shown("* * * 1-30 * *") == "* * * * * *"
+    assert shown("* * * * 1-11 *") == "* * * * * *"
+    assert shown("* * * * * 0-5") == "* * * * * *"
+    assert shown("* * 0-22 * * *") == "* * * * * *"
+    // One value fewer is not full.
+    assert shown("* 1-58 * * * *") == "* 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58 * * * *"
+    // A defaulted second of 0 is one value, not a star.
+    assert shown("0-58 * * * *") == "0 * * * * *"
+    assert shown("* * * * 0-5") == "0 * * * * *"
+}
+
+test "validate returns the schedule or the error" {
+    assert validate("0 9 * * *") is .Ok(_)
+    assert validate("bad") is .Err(_)
+    let .Err(e) = validate("*/0 * * * *") else {
+        assert false
+        return
+    }
+    assert Error.message(e) == "Field (minute) has a step of zero"
+}
+
+test "fields are read in order, so the first bad one reports" {
+    assert message("60 a * * *") == "Unknown alias: a"
+    assert message("60 * a * *") == "Unknown alias: a"
+    assert message("60 * 0 * *") == "Field value (60) is out of range"
+    assert message("* 25 0 * *") == "Field value (25) is out of range"
+}

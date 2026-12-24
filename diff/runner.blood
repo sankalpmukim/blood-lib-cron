@@ -1,0 +1,155 @@
+/// Differential test runner. Reads the cases `diff/cases.ts` records from the `cron` npm package,
+/// evaluates each with this package, and reports every case where the two differ. The exit status is
+/// 1 when any does.
+///
+///   bun diff/cases.ts && blood build cron_diff.main -o diff/runner && diff/runner diff/expected.tsv
+namespace cron_diff
+
+/// Appends `s` with the escapes the case file uses, so that messages with tabs and newlines
+/// compare as one line of text.
+fn push_escaped(mut out: str, s: str) {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' {
+            out.push("\\\\")
+            i += 1
+        } else if c == '\n' {
+            out.push("\\n")
+            i += 1
+        } else if c == '\r' {
+            out.push("\\r")
+            i += 1
+        } else if c == '\t' {
+            out.push("\\t")
+            i += 1
+        } else if c < 0x80 {
+            out.push_byte(c)
+            i += 1
+        } else {
+            // Any other byte leads a UTF-8 sequence, which is copied whole.
+            let run = i
+            i += 1
+            while i < b.len() && b[i] & 0xc0 == 0x80 {
+                i += 1
+            }
+            out.push(s[run..i])
+        }
+    }
+}
+
+/// `s` with the escapes undone.
+fn unescaped(s: str) -> str {
+    let b: [u8] = s
+    let out = ""
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' && i + 1 < b.len() {
+            let e = b[i + 1]
+            if e == '\\' || e == 'n' || e == 't' || e == 'r' {
+                out.push_byte(if e == 'n' { '\n' } else if e == 't' { '\t' } else if e == 'r' { '\r' } else { '\\' })
+                i += 2
+                continue
+            }
+        }
+        if c < 0x80 {
+            out.push_byte(c)
+            i += 1
+        } else {
+            // Any other byte leads a UTF-8 sequence, which is copied whole.
+            let run = i
+            i += 1
+            while i < b.len() && b[i] & 0xc0 == 0x80 {
+                i += 1
+            }
+            out.push(s[run..i])
+        }
+    }
+    out
+}
+
+/// The zone a case names: `sys`, `utc`, `fixed:<minutes>`, `spec:<luxon zone string>` or an IANA name.
+fn zone_for(spec: str) -> Result<cron.Zone, cron.Error> needs { std.sys.Fs, std.sys.Env } {
+    try {
+        if spec == "sys" {
+            .Ok(cron.Zone.system()?)
+        } else if spec == "utc" {
+            .Ok(cron.Zone.utc())
+        } else if spec.starts_with("fixed:") {
+            .Ok(cron.Zone.fixed(std.num.parse_i64(spec[6..].clone()) ?? 0)?)
+        } else if spec.starts_with("spec:") {
+            .Ok(cron.Zone.parse(spec[5..].clone())?)
+        } else {
+            .Ok(cron.Zone.parse(spec)?)
+        }
+    } catch {
+        e => .Err(e),
+    }
+}
+
+/// What this package answers for one case, in the case file's format: `OK` and a value, or `ERR`
+/// and the message.
+fn evaluate(kind: str, expr: str, zone_spec: str, start_text: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let zone = match move zone_for(zone_spec) {
+        .Ok(zone) => zone,
+        .Err(_) => return "ERR\tInvalid timezone.",
+    }
+    let start = std.num.parse_i64(start_text) ?? 0
+    let result = try {
+        if kind == "p" {
+            let out = "OK\t"
+            out.push(cron.Schedule.parse(expr)?.to_string())
+            out
+        } else {
+            let out = "OK\t"
+            std.text.push_i64(mut out, cron.next_from(expr, start, zone)?)
+            out
+        }
+    } catch {
+        e => {
+            // The case file marks the system zone's name, which Intl and the zoneinfo file can spell differently.
+            let message = if zone_spec == "sys" { sys_marked(cron.Error.message(e), zone) } else { cron.Error.message(e) }
+            let out = "ERR\t"
+            push_escaped(mut out, message)
+            out
+        }
+    }
+    result
+}
+
+fn sys_marked(message: str, zone: cron.Zone) -> str {
+    if cron.Zone.name(zone) is .Some(name) {
+        message.replace("Time Zone: $name -", "Time Zone: <sys> -")
+    } else {
+        message
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    let path: str = if args.len() > 0 { args[0].clone() } else { "diff/expected.tsv" }
+    let lines = std.sys.Fs.read_text(path)?.lines()
+    let total: u64 = 0
+    let mismatches: u64 = 0
+    let shown: u64 = 0
+    for line in lines {
+        if line.is_empty() {
+            continue
+        }
+        total += 1
+        let parts = line.split("\t")
+        let got = evaluate(parts[0], unescaped(parts[1]), unescaped(parts[2]), parts[3])
+        let want = "${parts[4]}\t${parts[5]}"
+        if got != want {
+            mismatches += 1
+            if shown < 50 {
+                shown += 1
+                std.sys.Stdio.write_out("kind=${parts[0]} expr=${parts[1]} zone=${parts[2]} start=${parts[3]}\n  want: $want\n  got:  $got\n")?
+            }
+        }
+    }
+    std.sys.Stdio.write_out("cases=$total mismatches=$mismatches\n")?
+    if mismatches > 0 { 1 } else { 0 }
+}

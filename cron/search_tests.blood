@@ -1,0 +1,224 @@
+/// Tests of next-run search, daylight saving, zones and the search's errors, with expected values
+/// computed by the `cron` npm package (4.4.0) and luxon.
+namespace cron
+
+/// An RFC 3339 instant in milliseconds since the epoch.
+priv fn stamp(iso: str) -> i64 {
+    try {
+        std.i64.div_floor(std.time.parse_rfc3339(iso)?.ns, 1_000_000)
+    } catch {
+        std.Malformed { .. } => {
+            assert false
+            0
+        },
+    }
+}
+
+/// An RFC 3339-like wall clock outside the years `std.time.parse_rfc3339` accepts, as UTC milliseconds.
+priv fn utc_ms(year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8, millisecond: u32) -> i64 {
+    civil_ms(Civil { year, month, day, hour, minute, second, millisecond })
+}
+
+/// The first run, or the empty string.
+priv fn run_at(expr: str, start_ms: i64, zone: Zone) -> i64 fails { Error } {
+    Schedule.parse(expr)?.next_from(start_ms, zone)?
+}
+
+/// The message of the failure, or the empty string when a run is found.
+priv fn next_message(expr: str, start_ms: i64, zone: Zone) -> str {
+    try {
+        let _ = run_at(expr, start_ms, zone)?
+        ""
+    } catch {
+        e => Error.message(e),
+    }
+}
+
+/// Whether parsing a zone string fails.
+priv fn zone_parse_fails(spec: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    try {
+        let _ = Zone.parse(spec)?
+        false
+    } catch {
+        _ => true,
+    }
+}
+
+test "a skipped wall clock in spring forward lands after the gap" { provide { std.sys.Host } {
+    let ny = Zone.named("America/New_York")?
+    let start = stamp("2026-03-07T17:00:00Z")
+    // 02:00 and 02:30 do not exist on 2026-03-08: both runs land at 03:00 EDT.
+    assert run_at("0 2 * * *", start, ny)? == 1_772_953_200_000
+    assert run_at("30 2 * * *", start, ny)? == 1_772_953_200_000
+    assert run_at("59 59 2 * * *", start, ny)? == 1_772_953_259_000
+    assert run_at("0 3 * * *", start, ny)? == 1_772_953_200_000
+    assert run_at("1 30 2 * * *", start, ny)? == 1_772_953_201_000
+    // Every second steps over the gap one real second at a time.
+    assert run_at("* * * * * *", stamp("2026-03-08T06:59:58Z"), ny)? == 1_772_953_199_000
+    }
+}
+
+test "a repeated wall clock in fall back keeps node-cron's choices" { provide { std.sys.Host } {
+    let ny = Zone.named("America/New_York")?
+    assert run_at("0 1 * * *", stamp("2026-10-31T16:00:00Z"), ny)? == 1_793_509_200_000
+    assert run_at("30 1 * * *", stamp("2026-10-31T16:00:00Z"), ny)? == 1_793_511_000_000
+    // Before the second 01:30, the first still comes first.
+    assert run_at("30 1 * * *", stamp("2026-11-01T05:29:00Z"), ny)? == 1_793_511_000_000
+    // At or after it, the repeated hour is not taken again.
+    assert run_at("30 1 * * *", stamp("2026-11-01T05:35:00Z"), ny)? == 1_793_601_000_000
+    assert run_at("30 1 * * *", stamp("2026-11-01T05:30:00.500Z"), ny)? == 1_793_601_000_000
+    assert run_at("0 2 * * *", stamp("2026-11-01T04:59:30Z"), ny)? == 1_793_512_800_000
+    assert run_at("*/30 * * * *", stamp("2026-11-01T04:45:10Z"), ny)? == 1_793_509_200_000
+    assert run_at("*/15 * * * *", stamp("2026-11-01T05:31:00Z"), ny)? == 1_793_511_900_000
+    }
+}
+
+test "southern hemisphere transitions keep their quirks" { provide { std.sys.Host } {
+    let sydney = Zone.named("Australia/Sydney")?
+    let spring = stamp("2026-10-03T02:00:00Z")
+    assert run_at("30 2 * * *", spring, sydney)? == 1_791_045_000_000
+    let fall = stamp("2026-04-04T02:00:00Z")
+    assert run_at("0 3 * * *", fall, sydney)? == 1_775_318_400_000
+    assert run_at("30 2 * * *", fall, sydney)? == 1_775_316_600_000
+    assert run_at("30 2 * * *", stamp("2026-04-05T02:15:00Z"), sydney)? == 1_775_406_600_000
+    assert run_at("0 3 * * *", stamp("2026-04-04T15:30:00Z"), sydney)? == 1_775_318_400_000
+
+    let lord_howe = Zone.named("Australia/Lord_Howe")?
+    let lh_fall = stamp("2026-04-04T13:00:00Z")
+    assert run_at("30 2 * * *", lh_fall, lord_howe)? == 1_775_313_000_000
+    assert run_at("0 2 * * *", lh_fall, lord_howe)? == 1_775_314_800_000
+    assert run_at("15 2 * * *", lh_fall, lord_howe)? == 1_775_315_700_000
+    assert run_at("45 1 * * *", lh_fall, lord_howe)? == 1_775_313_900_000
+    let lh_spring = stamp("2026-10-02T13:30:00Z")
+    assert run_at("15 2 * * *", lh_spring, lord_howe)? == 1_790_955_900_000
+    assert run_at("45 1 * * *", lh_spring, lord_howe)? == 1_790_954_100_000
+    }
+}
+
+test "calendar fields walk to the next matching day, month and leap year" {
+    let zone = Zone.utc()
+    let start = stamp("2026-12-23T10:07:30.500Z")
+    assert run_at("* * * * * *", start, zone)? == 1_798_020_451_000
+    assert run_at("* * * * * *", stamp("2026-12-23T10:07:30Z"), zone)? == 1_798_020_451_000
+    assert run_at("59 59 23 * * *", stamp("2026-12-23T23:59:59Z"), zone)? == 1_798_156_799_000
+    assert run_at("0 0 * * *", stamp("2026-12-31T23:59:59.999Z"), zone)? == 1_798_761_600_000
+    assert run_at("0 0 0 1 1 *", stamp("2026-12-31T23:59:59.999Z"), zone)? == 1_798_761_600_000
+    assert run_at("0 0 0 * * 1", stamp("2026-12-27T00:00:00Z"), zone)? == 1_798_416_000_000
+    assert run_at("0 0 0 * * 0", stamp("2026-12-27T00:00:00Z"), zone)? == 1_798_934_400_000
+    assert run_at("0 0 0 * * 6", stamp("2026-12-27T00:00:00Z"), zone)? == 1_798_848_000_000
+    // Day of month and weekday must both match when both are restricted.
+    assert run_at("0 0 0 1 * 1", stamp("2026-12-27T00:00:00Z"), zone)? == 1_798_416_000_000
+    assert run_at("0 0 0 1 * 0", stamp("2026-12-27T00:00:00Z"), zone)? == 1_798_761_600_000
+    assert run_at("0 0 0 31 * *", stamp("2027-02-01T00:00:00Z"), zone)? == 1_806_451_200_000
+    assert run_at("0 0 0 29 2 *", stamp("2027-03-01T00:00:00Z"), zone)? == 1_835_395_200_000
+    assert run_at("0 0 0 29 2 *", stamp("2028-03-01T00:00:00Z"), zone)? == 1_961_625_600_000
+    assert run_at("0 0 12 1 jan *", stamp("2026-01-15T00:00:00Z"), zone)? == 1_798_804_800_000
+    assert run_at("0 9 * * *", stamp("1969-12-31T23:59:59Z"), zone)? == 32_400_000
+}
+
+test "start dates at the edges of JavaScript Date and the search" {
+    let zone = Zone.utc()
+    // A year before 1000 does not parse as yyyy.
+    assert next_message("0 9 * * *", utc_ms(999, 12, 31, 23, 59, 59, 0), zone) ==
+        "ERROR: You specified an invalid date."
+    assert run_at("0 9 * * *", utc_ms(1000, 1, 1, 0, 0, 0, 0), zone)? == -30_610_191_600_000
+    assert run_at("0 9 * * *", utc_ms(2262, 4, 11, 23, 47, 16, 854), zone)? == 9_223_405_200_000
+    assert run_at("0 9 * * *", utc_ms(9999, 12, 31, 0, 0, 0, 0), zone)? == 253_402_246_800_000
+    // Past year 9999 the search runs out of the eight years it may look ahead.
+    assert next_message("0 0 31 2 *", utc_ms(9999, 12, 31, 0, 0, 0, 0), zone) ==
+        "Something went wrong. No execution date was found in the next 8 years.\n\t\t\t\t\t\t\tPlease provide the following string if you would like to help debug:\n\t\t\t\t\t\t\tTime Zone: 0 - Cron String: 0 0 31 2 * - UTC offset: 0 - current Date: 9999-12-31T00:00:00.000Z"
+    // A date beyond JavaScript's range is an invalid date.
+    assert next_message("0 9 * * *", 8_640_000_000_000_001, zone) ==
+        "ERROR: You specified an invalid date."
+}
+
+test "a day no year has names its zone and current date in the error" {
+    assert next_message("0 0 0 30 2 *", stamp("2027-01-01T00:00:00Z"), Zone.utc()) ==
+        "Something went wrong. No execution date was found in the next 8 years.\n\t\t\t\t\t\t\tPlease provide the following string if you would like to help debug:\n\t\t\t\t\t\t\tTime Zone: 0 - Cron String: 0 0 0 30 2 * - UTC offset: 0 - current Date: 2027-01-01T00:00:00.000Z"
+    assert next_message("0 0 0 31 2 *", stamp("2026-12-23T10:07:30.500Z"), Zone.utc()) ==
+        "Something went wrong. No execution date was found in the next 8 years.\n\t\t\t\t\t\t\tPlease provide the following string if you would like to help debug:\n\t\t\t\t\t\t\tTime Zone: 0 - Cron String: 0 0 0 31 2 * - UTC offset: 0 - current Date: 2026-12-23T10:07:30.500Z"
+}
+
+test "zones parse as luxon reads them" { provide { std.sys.Host } {
+    assert Zone.parse("UTC")? is Zone.Fixed(0)
+    assert Zone.parse("gmt")? is Zone.Fixed(0)
+    assert Zone.parse("utc")? is Zone.Fixed(0)
+    assert Zone.parse("utc+5:30")? is Zone.Fixed(330)
+    assert Zone.parse("UTC-08:00")? is Zone.Fixed(-480)
+    assert Zone.parse("utc+99:59")? is Zone.Fixed(5999)
+    assert Zone.parse("utc+5")? is Zone.Fixed(300)
+    assert Zone.parse("utc-0")? is Zone.Fixed(0)
+    assert zone_parse_fails("utc+100")
+    assert zone_parse_fails("utc+5:3")
+    assert Zone.parse("local")? is Zone.Local { .. }
+    assert Zone.parse("system")? is Zone.Local { .. }
+    assert Zone.parse("default")? is Zone.Local { .. }
+    assert Zone.parse("")? is Zone.UtcSystem { .. }
+    assert Zone.parse("Asia/Kolkata")? is Zone.Named { .. }
+    assert zone_parse_fails("Factory")
+    assert zone_parse_fails("posixrules")
+    assert zone_parse_fails("posix/Asia/Kolkata")
+    assert zone_parse_fails("Not/A_Zone")
+    let name = Zone.name(Zone.parse("Asia/Kolkata")?)
+    assert name is .Some("Asia/Kolkata")
+    assert Zone.name(Zone.parse("local")?) is .None
+    assert Zone.name(Zone.utc()) is .None
+    }
+}
+
+test "named and fixed zones place the same run on their clocks" { provide { std.sys.Host } {
+    let start = stamp("2026-12-23T10:07:30.500Z")
+    let kolkata = Zone.parse("Asia/Kolkata")?
+    assert run_at("0 9 * * *", start, kolkata)? == 1_798_083_000_000
+    assert run_at("0 9 * * *", stamp("2026-12-23T03:30:00Z"), kolkata)? == 1_798_083_000_000
+    assert Zone.offset_minutes(kolkata, start) == 330
+
+    let offset = Zone.parse("utc+5:30")?
+    assert run_at("0 9 * * *", start, offset)? == 1_798_083_000_000
+    let west = Zone.parse("UTC-08:00")?
+    assert run_at("0 9 * * *", start, west)? == 1_798_045_200_000
+    // Reading a fixed offset's wall clock as if UTC can leave the zone's own calendar day behind.
+    let far = Zone.parse("utc+99:59")?
+    assert run_at("0 9 * * *", start, far)? == 1_798_088_460_000
+    assert Zone.offset_minutes(far, start) == 5999
+    }
+}
+
+test "local and empty zones keep the machine clock for the eight-year limit" { provide { std.sys.Host } {
+    let start = stamp("2026-12-23T10:07:30.500Z")
+    let tail = " - Cron String: 0 0 0 31 2 * - UTC offset: 0 - current Date: "
+    let head = "Something went wrong. No execution date was found in the next 8 years.\n\t\t\t\t\t\t\tPlease provide the following string if you would like to help debug:\n\t\t\t\t\t\t\t"
+    let local = Zone.parse("local")?
+    assert Zone.name(local) is .None
+    let clock = instant_at_clock(local, start)?
+    let current = format_iso(clock.wall, clock.offset, false)
+    // `local` prints an empty quoted zone name in the no-run message.
+    assert next_message("0 0 0 31 2 *", start, local) == "${head}Time Zone: \"\"${tail}${current}"
+    // The empty zone string searches on UTC but still takes its limit and message from local time.
+    let empty = Zone.parse("")?
+    assert Zone.name(empty) is .None
+    assert next_message("0 0 0 31 2 *", start, empty) == "${head}Time Zone: 0${tail}${current}"
+    }
+}
+
+test "next_runs returns consecutive runs" {
+    let zone = Zone.utc()
+    let runs = Schedule.parse("0 9 * * *")?.next_runs(stamp("2026-12-23T10:07:30.500Z"), zone, 3)?
+    assert runs.len() == 3
+    assert runs[0] == 1_798_102_800_000
+    assert runs[1] == 1_798_189_200_000
+    assert runs[2] == 1_798_275_600_000
+    // Zero runs asks for nothing.
+    assert Schedule.parse("* * * * *")?.next_runs(stamp("2026-12-23T10:07:30.500Z"), zone, 0)?.len() == 0
+}
+
+test "the system zone resolves as a named system zone" { provide { std.sys.Host } {
+    let zone = Zone.system()?
+    assert zone is Zone.System { .. }
+    if Zone.name(zone) is .Some(name) {
+        assert name.len() > 0
+    } else {
+        assert false
+    }
+    }
+}

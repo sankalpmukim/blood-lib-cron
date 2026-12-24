@@ -1,0 +1,57 @@
+/// Tests of the whole `cron` package through its public API: parse, message, next run.
+namespace cron
+
+/// An RFC 3339 instant in milliseconds since the epoch.
+priv fn at(iso: str) -> i64 {
+    try {
+        std.i64.div_floor(std.time.parse_rfc3339(iso)?.ns, 1_000_000)
+    } catch {
+        std.Malformed { .. } => {
+            assert false
+            0
+        },
+    }
+}
+
+priv fn parse_err(expr: str) -> str {
+    try {
+        let _ = Schedule.parse(expr)?
+        ""
+    } catch {
+        e => Error.message(e),
+    }
+}
+
+test "parse normalizes five and six fields like CronTime.toString" {
+    assert Schedule.parse("* * * * *")?.to_string() == "0 * * * * *"
+    assert Schedule.parse("*/5 * * * *")?.to_string() == "0 0,5,10,15,20,25,30,35,40,45,50,55 * * * *"
+    assert Schedule.parse("@DAILY")?.to_string() == "0 0 0 * * *"
+    assert Schedule.parse("5/15 * * * *")?.to_string() == "0 5,20,35,50 * * * *"
+}
+
+test "parse fails with the cron package's messages" {
+    assert parse_err("not a cron") == "Unknown alias: not"
+    assert parse_err("") == "Too few fields"
+    assert parse_err("0 0 0 * *") == "Field value (0) is out of range"
+    assert parse_err("*/0 * * * *") == "Field (minute) has a step of zero"
+    assert parse_err("5-* * * * *") == "Field (5-*) has an invalid wildcard expression"
+}
+
+test "next_from walks minutes, days and months in a fixed zone" {
+    let start = at("2026-12-23T10:07:30.500Z")
+    let zone = Zone.utc()
+    assert Schedule.parse("*/15 * * * *")?.next_from(start, zone)? == 1_798_020_900_000
+    assert Schedule.parse("0 9 * * *")?.next_from(start, zone)? == 1_798_102_800_000
+    assert Schedule.parse("0 0 29 2 *")?.next_from(start, zone)? == 1_835_395_200_000
+}
+
+test "a day no year has fails after eight years with the debug string" {
+    let got = try {
+        let _ = Schedule.parse("0 0 31 2 *")?.next_from(at("2026-12-23T10:07:30.500Z"), Zone.Fixed(330))?
+        ""
+    } catch {
+        e => Error.message(e),
+    }
+    let want = "Something went wrong. No execution date was found in the next 8 years.\n\t\t\t\t\t\t\tPlease provide the following string if you would like to help debug:\n\t\t\t\t\t\t\tTime Zone: 330 - Cron String: 0 0 31 2 * - UTC offset: 0 - current Date: 2026-12-23T15:37:30.500+05:30"
+    assert got == want
+}
