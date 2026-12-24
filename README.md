@@ -10,16 +10,28 @@ clock, so the same call always returns the same run.
 
 ## Adding to another package
 
-Add the library from its tagged Git repository and lock it:
+Blood derives the dependency name from the repository name, and `blood-lib-cron` is not a valid
+Blood package identifier because of its hyphens. Pass `--name cron` to use the package's manifest
+name:
 
 ```sh
-blood pkg add github:sankalpmukim/blood-lib-cron@v0.1.0
+blood pkg add github:sankalpmukim/blood-lib-cron@v0.1.0 --name cron
 blood pkg lock
 ```
 
-`blood pkg add` records the dependency and prints any capability lines needed for zone functions
-that read the system's zoneinfo files or environment. The package is imported under its manifest
-name, `cron` (for example `cron.Schedule.parse` and `cron.next_from`).
+The `time` dependency used for TZif rules needs filesystem access, so `blood pkg add` reports a
+transitive capability grant and exits without changing files until it is present. Add this to
+`package.blood` (or `workspace.blood` when using a workspace), then run the commands above:
+
+```blood
+grants: [
+    Grant { via: ["cron", "time"], caps: [.Fs] }
+]
+```
+
+The package is imported under its manifest name, `cron` (for example `cron.Schedule.parse` and
+`cron.next_from`). Zone functions that read the system's zoneinfo files or environment need
+`std.sys.Fs` and `std.sys.Env` where they are called.
 
 ## Usage
 
