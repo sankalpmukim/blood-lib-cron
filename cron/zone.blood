@@ -1,0 +1,177 @@
+/// The clock a schedule runs on, and luxon's wall-clock-to-instant arithmetic on it.
+namespace cron
+
+/// The widest fixed offset luxon reads from a zone string (`UTC+99:59`), in minutes.
+pub const MAX_FIXED_MINUTES: i64 = 99 * 60 + 99
+
+/// Where a schedule is evaluated.
+pub enum Zone {
+    /// A clock at a fixed offset, in minutes east of UTC. `0` is UTC.
+    Fixed(i64)
+    /// A named zone and its TZif rules, such as `America/New_York`: daylight saving included.
+    Named { name: str, tz: time.TimeZone }
+    /// The machine's own zone, which `cron` uses when given no zone: IANA rules for finding runs,
+    /// but JavaScript's local `Date` clock (offsets in whole minutes) for the eight-year limit and
+    /// the time an error message prints.
+    System { name: str, tz: time.TimeZone }
+    /// The machine's zone as luxon's `local`, `system` or `default`: JavaScript's local `Date`
+    /// clock throughout, and unnamed in `cron`'s error messages.
+    Local { tz: time.TimeZone }
+    /// The empty zone string `cron` accepts: schedules run on UTC, while its eight-year limit and
+    /// error message still follow the machine's local clock.
+    UtcSystem { tz: time.TimeZone }
+}
+
+/// UTC.
+pub fn Zone.utc() -> Zone {
+    Zone.Fixed(0)
+}
+
+/// A clock at a fixed `minutes` east of UTC. Fails [[Error.InvalidUtcOffset]] past ±99:59,
+/// where luxon stops reading offsets too.
+pub fn Zone.fixed(minutes: i64) -> Zone fails { Error } {
+    if minutes < -MAX_FIXED_MINUTES || minutes > MAX_FIXED_MINUTES {
+        fail Error.InvalidUtcOffset
+    }
+    Zone.Fixed(minutes)
+}
+
+/// The IANA name of a named or system zone. A `local`, `system` or `default` zone has none.
+pub fn Zone.name(z: Zone) -> Option<view str> {
+    match z {
+        Zone.Named { name, .. } | Zone.System { name, .. } => .Some(name),
+        Zone.Fixed(_) | Zone.Local { .. } | Zone.UtcSystem { .. } => .None,
+    }
+}
+
+/// The zone's offset from UTC at `ts_ms`, in minutes east, as luxon's `DateTime.offset` reports it.
+pub fn Zone.offset_minutes(z: Zone, ts_ms: i64) -> i64 {
+    clock_offset_ms(z, ts_ms) / MS_PER_MINUTE
+}
+
+/// Whether the zone is a fixed offset. luxon prints a zero offset as `Z` only for fixed zones.
+priv fn is_fixed(z: Zone) -> bool {
+    match z {
+        Zone.Fixed(_) => true,
+        Zone.Named { .. } | Zone.System { .. } | Zone.Local { .. } | Zone.UtcSystem { .. } => false,
+    }
+}
+
+/// The offset from UTC at `ts_ms` in the zone schedules are searched on, in milliseconds east.
+/// A named or system zone keeps the seconds TZif records; `local` rounds to the whole minutes a
+/// JavaScript `Date` reports, and the empty zone string searches on UTC.
+priv fn offset_ms(zone: Zone, ts_ms: i64) -> i64 {
+    match zone {
+        Zone.Fixed(minutes) => minutes * MS_PER_MINUTE,
+        Zone.Named { tz, .. } | Zone.System { tz, .. } => tz_offset_ms(tz, ts_ms),
+        Zone.Local { tz } => tz_local_offset_ms(tz, ts_ms),
+        Zone.UtcSystem { .. } => 0,
+    }
+}
+
+/// The offset from UTC at `ts_ms` on the clock luxon's `Settings.defaultZone` uses: the zone
+/// itself for named and fixed zones, and JavaScript's whole-minute local clock for the machine's
+/// zone and the empty zone string.
+priv fn clock_offset_ms(zone: Zone, ts_ms: i64) -> i64 {
+    match zone {
+        Zone.Fixed(minutes) => minutes * MS_PER_MINUTE,
+        Zone.Named { tz, .. } => tz_offset_ms(tz, ts_ms),
+        Zone.System { tz, .. } | Zone.Local { tz } | Zone.UtcSystem { tz } => tz_local_offset_ms(tz, ts_ms),
+    }
+}
+
+/// The TZif offset at `ts_ms`, in milliseconds east.
+priv fn tz_offset_ms(tz: time.TimeZone, ts_ms: i64) -> i64 {
+    tz.offset_at(std.i64.div_floor(ts_ms, MS_PER_SECOND)).offset_secs.to_i64() * MS_PER_SECOND
+}
+
+/// The offset a JavaScript `Date` reports for a TZif zone: `getTimezoneOffset()` is in whole
+/// minutes, truncated toward zero (an 1880 New York offset of -4:56:02 is -296 minutes).
+priv fn tz_local_offset_ms(tz: time.TimeZone, ts_ms: i64) -> i64 {
+    let secs = tz.offset_at(std.i64.div_floor(ts_ms, MS_PER_SECOND)).offset_secs.to_i64()
+    (secs / 60) * MS_PER_MINUTE
+}
+
+/// A resolved instant: what luxon's `DateTime` holds that `CronTime.getNextDateFrom` reads.
+@derive(Copy)
+priv struct Instant {
+    /// Milliseconds since 1970-01-01T00:00:00Z.
+    ts: i64
+    /// The zone's offset at `ts`, in milliseconds east of UTC.
+    offset: i64
+    /// The wall clock at `ts`.
+    wall: Civil
+}
+
+/// The instant `ts_ms` as read on the zone schedules are searched on (luxon's `setZone`, which
+/// keeps the instant).
+priv fn instant_at(zone: Zone, ts_ms: i64) -> Instant fails { Error } {
+    instant_at_mode(zone, ts_ms, false)?
+}
+
+/// The instant `ts_ms` as luxon's `DateTime.local()` reads it on the default clock.
+priv fn instant_at_clock(zone: Zone, ts_ms: i64) -> Instant fails { Error } {
+    instant_at_mode(zone, ts_ms, true)?
+}
+
+priv fn instant_at_mode(zone: Zone, ts_ms: i64, clock: bool) -> Instant fails { Error } {
+    let offset = if clock { clock_offset_ms(zone, ts_ms) } else { offset_ms(zone, ts_ms) }
+    let local_ms = ts_ms + offset
+    if local_ms < -MAX_MS || local_ms > MAX_MS {
+        fail Error.InvalidDate
+    }
+    Instant { ts: ts_ms, offset, wall: civil_at(local_ms) }
+}
+
+/// luxon's `fixOffset`: the instant whose wall clock on `zone` is `local_ms` (a wall clock read as
+/// if UTC), with the offset it resolved to. `guess_ms` is the offset tried first, and it decides a
+/// repeated wall clock: the occurrence whose offset is the guess wins, so the one that is not.
+/// A wall clock that exists once resolves to it whatever the guess, and a skipped one lands after
+/// the gap with the later offset.
+priv fn fix_offset(zone: Zone, local_ms: i64, guess_ms: i64) -> (i64, i64) {
+    fix_offset_mode(zone, local_ms, guess_ms, false)
+}
+
+priv fn fix_offset_mode(zone: Zone, local_ms: i64, guess_ms: i64, clock: bool) -> (i64, i64) {
+    let utc_guess = local_ms - guess_ms
+    let o2 = if clock { clock_offset_ms(zone, utc_guess) } else { offset_ms(zone, utc_guess) }
+    if guess_ms == o2 {
+        return (utc_guess, o2)
+    }
+    let utc_guess = utc_guess - (o2 - guess_ms)
+    let o3 = if clock { clock_offset_ms(zone, utc_guess) } else { offset_ms(zone, utc_guess) }
+    if o2 == o3 {
+        return (utc_guess, o2)
+    }
+    let low = if o2 < o3 { o2 } else { o3 }
+    (local_ms - low, o2 + o3 - low)
+}
+
+/// The instant whose wall clock on the search zone is `wall_ms` (read as if UTC): luxon's
+/// `DateTime.fromFormat(text, fmt, { zone })`. `guess_ms` is the offset at "now" that luxon guesses with.
+priv fn from_wall(zone: Zone, wall_ms: i64, guess_ms: i64) -> Instant fails { Error } {
+    let (ts, _) = fix_offset(zone, wall_ms, guess_ms)
+    instant_at(zone, ts)?
+}
+
+/// `at` moved by `millis` real milliseconds, then read again on the search zone: luxon's `plus`
+/// and `minus` of hours, minutes and seconds. luxon first re-derives `at` from its own wall clock
+/// with its own offset as the guess; the round trip is kept because across a repeated wall clock
+/// it lands on the other occurrence, and node-cron's result depends on that.
+priv fn shift(zone: Zone, at: Instant, millis: i64) -> Instant fails { Error } {
+    let (ts, _) = fix_offset(zone, civil_ms(at.wall), at.offset)
+    instant_at(zone, ts + millis)?
+}
+
+/// The same wall clock `years` later, the day clamped to the month's length: luxon's
+/// `plus({ years })`, which moves the calendar and keeps the clock reading, on the default clock
+/// (JavaScript's local clock for the machine's zone).
+priv fn plus_years(zone: Zone, at: Instant, years: i64) -> Instant fails { Error } {
+    let date = at.wall
+    let year = date.year + years.to_i32()
+    let last = days_in_month(year, date.month)
+    let day = if date.day > last { last } else { date.day }
+    let wall = civil_ms(Civil { year, day, ..date })
+    let (ts, _) = fix_offset_mode(zone, wall, at.offset, true)
+    instant_at_mode(zone, ts, true)?
+}

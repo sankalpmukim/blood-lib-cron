@@ -1,0 +1,101 @@
+/// The failures `cron` raises, and the messages the `cron` npm package gives them.
+namespace cron
+
+/// One field of an expression, in the order the `cron` package parses them.
+@derive(Copy, Eq)
+pub enum Unit {
+    Second
+    Minute
+    Hour
+    DayOfMonth
+    Month
+    DayOfWeek
+}
+
+impl std.Show for Unit {
+    fn show(u: Self, mut s: str) {
+        match u {
+            Unit.Second => s.push("second")
+            Unit.Minute => s.push("minute")
+            Unit.Hour => s.push("hour")
+            Unit.DayOfMonth => s.push("dayOfMonth")
+            Unit.Month => s.push("month")
+            Unit.DayOfWeek => s.push("dayOfWeek")
+        }
+    }
+}
+
+/// Why an expression was refused or no next run could be found. Each variant carries what
+/// [[Error.message]] needs to give the text the `cron` package raises for the same fault.
+pub enum Error {
+    /// A run of one to three letters that is neither a month nor a weekday name.
+    UnknownAlias { alias: str }
+    /// Fewer than five fields.
+    TooFewFields
+    /// More than six fields.
+    TooManyFields
+    /// A `*` that does not start its comma-separated piece. `field` is that piece, names replaced.
+    InvalidWildcard { field: str }
+    /// A `/0` step.
+    StepOfZero { unit: Unit }
+    /// A range whose start is past its end.
+    InvalidRange { unit: Unit }
+    /// A value outside its field's limits. `value` is the whole field, names replaced and `*` expanded.
+    OutOfRange { value: str }
+    /// A piece that is not `n`, `n-m`, `n/s` or `n-m/s`.
+    CannotParse { unit: Unit }
+    /// A time-zone string luxon does not know.
+    InvalidTimezone
+    /// A fixed offset outside the ±99:59 that luxon reads from a zone string.
+    InvalidUtcOffset
+    /// A start time the package cannot read: outside the years 1000 to 9999, or past the
+    /// ±100 million days a JavaScript `Date` covers.
+    InvalidDate
+    /// No run in the next eight years. `zone` and `source` name what was evaluated, and
+    /// `current` is the start time on that zone's clock, as luxon's `toString()` writes it.
+    NoExecutionDate { zone: str, source: str, current: str }
+}
+
+/// The message the `cron` npm package raises for `e`.
+pub fn Error.message(e: Error) -> str {
+    let out = ""
+    push_message(e, mut out)
+    out
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut s: str) {
+        push_message(e, mut s)
+    }
+}
+
+priv fn push_message(e: Error, mut out: str) {
+    match e {
+        .UnknownAlias { alias } => out.push("Unknown alias: $alias")
+        .TooFewFields => out.push("Too few fields")
+        .TooManyFields => out.push("Too many fields")
+        .InvalidWildcard { field } => out.push("Field ($field) has an invalid wildcard expression")
+        .StepOfZero { unit } => {
+            out.push("Field (")
+            std.Show.show(unit, mut out)
+            out.push(") has a step of zero")
+        }
+        .InvalidRange { unit } => {
+            out.push("Field (")
+            std.Show.show(unit, mut out)
+            out.push(") has an invalid range")
+        }
+        .OutOfRange { value } => out.push("Field value ($value) is out of range")
+        .CannotParse { unit } => {
+            out.push("Field (")
+            std.Show.show(unit, mut out)
+            out.push(") cannot be parsed")
+        }
+        .InvalidTimezone => out.push("Invalid timezone.")
+        .InvalidUtcOffset => out.push("ERROR: You specified an invalid UTC offset.")
+        .InvalidDate => out.push("ERROR: You specified an invalid date.")
+        .NoExecutionDate { zone, source, current } => out.push(
+            "Something went wrong. No execution date was found in the next 8 years.\n\t\t\t\t\t\t\tPlease provide the following string if you would like to help debug:\n\t\t\t\t\t\t\tTime Zone: $zone - Cron String: $source - UTC offset: 0 - current Date: $current",
+        )
+    }
+}

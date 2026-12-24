@@ -1,0 +1,128 @@
+/// Wall-clock arithmetic on milliseconds read as if UTC, which is how the `cron` package walks a
+/// schedule, plus the two small formats its messages need.
+namespace cron
+
+const MS_PER_SECOND: i64 = 1_000
+const MS_PER_MINUTE: i64 = 60_000
+const MS_PER_HOUR: i64 = 3_600_000
+const MS_PER_DAY: i64 = 86_400_000
+/// The span a JavaScript `Date` and luxon cover: ±100,000,000 days from 1970-01-01, in milliseconds.
+const MAX_MS: i64 = 8_640_000_000_000_000
+
+/// A wall clock: a calendar date and a time of day, with no zone.
+@derive(Copy, Eq)
+priv struct Civil {
+    year: i32
+    /// 1..=12.
+    month: u8
+    /// 1..=31.
+    day: u8
+    hour: u8
+    minute: u8
+    second: u8
+    millisecond: u32
+}
+
+/// The wall clock `ms` milliseconds after 1970-01-01T00:00:00Z, read as if UTC (luxon's `tsToObj`).
+/// It works from days and milliseconds rather than nanoseconds, so it covers all of `MAX_MS`.
+priv fn civil_at(ms: i64) -> Civil requires ms >= -MAX_MS && ms <= MAX_MS {
+    let day = std.i64.div_floor(ms, MS_PER_DAY)
+    let within = ms - day * MS_PER_DAY
+    let date = std.time.civil_from_days(day)
+    let hour = within / MS_PER_HOUR
+    let minute = (within - hour * MS_PER_HOUR) / MS_PER_MINUTE
+    let rest = within - hour * MS_PER_HOUR - minute * MS_PER_MINUTE
+    let month: u8 = date.month
+    let day_of_month: u8 = date.day
+    Civil {
+        year: date.year,
+        month,
+        day: day_of_month,
+        hour: hour.to_u8(),
+        minute: minute.to_u8(),
+        second: (rest / MS_PER_SECOND).to_u8(),
+        millisecond: (rest % MS_PER_SECOND).to_u32(),
+    }
+}
+
+/// Milliseconds after the epoch of the wall clock `c`, read as if UTC (luxon's `objToLocalTS`).
+priv fn civil_ms(c: Civil) -> i64 {
+    let days = std.time.days_from_civil(std.time.Date { year: c.year, month: std.time.Month(c.month), day: std.time.Day(c.day) })
+    days * MS_PER_DAY + c.hour.to_i64() * MS_PER_HOUR + c.minute.to_i64() * MS_PER_MINUTE + c.second.to_i64() * MS_PER_SECOND + c.millisecond.to_i64()
+}
+
+/// `c` without its milliseconds: luxon's `fromFormat` drops them when it rebuilds a date from text.
+priv fn civil_second_ms(c: Civil) -> i64 {
+    civil_ms(Civil { millisecond: 0, ..c })
+}
+
+/// Midnight on `year-month-day`, in milliseconds after the epoch, read as if UTC.
+priv fn midnight_ms(year: i32, month: u8, day: u8) -> i64 {
+    civil_ms(Civil { year, month, day, hour: 0, minute: 0, second: 0, millisecond: 0 })
+}
+
+/// Day of week of `c` as cron numbers it: 0 is Sunday through 6 is Saturday.
+priv fn weekday(c: Civil) -> u8 {
+    match std.time.weekday(std.time.Date { year: c.year, month: std.time.Month(c.month), day: std.time.Day(c.day) }) {
+        std.time.Weekday.Sun => 0
+        std.time.Weekday.Mon => 1
+        std.time.Weekday.Tue => 2
+        std.time.Weekday.Wed => 3
+        std.time.Weekday.Thu => 4
+        std.time.Weekday.Fri => 5
+        std.time.Weekday.Sat => 6
+    }
+}
+
+/// The days in `month` of `year`.
+priv fn days_in_month(year: i32, month: u8) -> u8 {
+    std.time.days_in_month(year, std.time.Month(month))
+}
+
+/// Appends `v` in decimal, zero-padded to `width` digits.
+priv fn push_padded(mut out: str, v: u64, width: u64) {
+    let p: u64 = loop (p: u64 = 1, left: u64 = width - 1) {
+        if left == 0 { break p }
+        continue(p * 10, left - 1)
+    }
+    while p > 0 {
+        out.push_byte('0' + ((v / p) % 10).to_u8())
+        p = p / 10
+    }
+}
+
+/// Appends `offset_ms` the way luxon's `toISO()` writes a zone's offset: `Z` for a fixed-offset
+/// zone at UTC, else `+05:30` or `-08:00`, with the minutes truncated toward zero so that -30
+/// minutes is `-00:30`.
+priv fn push_offset(mut out: str, offset_ms: i64, fixed: bool) {
+    if fixed && offset_ms == 0 {
+        out.push_byte('Z')
+        return
+    }
+    let minutes = offset_ms / MS_PER_MINUTE
+    out.push_byte(if offset_ms >= 0 { '+' } else { '-' })
+    let magnitude: u64 = (if minutes < 0 { -minutes } else { minutes }).to_u64()
+    push_padded(mut out, magnitude / 60, 2)
+    out.push_byte(':')
+    push_padded(mut out, magnitude % 60, 2)
+}
+
+/// `c` at `offset_ms` as luxon's `toISO()` writes it, for example `2026-12-23T10:30:00.000+05:30`.
+priv fn format_iso(c: Civil, offset_ms: i64, fixed: bool) -> str {
+    let out = ""
+    push_padded(mut out, c.year.to_u64(), 4)
+    out.push_byte('-')
+    push_padded(mut out, c.month.to_u64(), 2)
+    out.push_byte('-')
+    push_padded(mut out, c.day.to_u64(), 2)
+    out.push_byte('T')
+    push_padded(mut out, c.hour.to_u64(), 2)
+    out.push_byte(':')
+    push_padded(mut out, c.minute.to_u64(), 2)
+    out.push_byte(':')
+    push_padded(mut out, c.second.to_u64(), 2)
+    out.push_byte('.')
+    push_padded(mut out, c.millisecond.to_u64(), 3)
+    push_offset(mut out, offset_ms, fixed)
+    out
+}

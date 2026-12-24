@@ -1,0 +1,111 @@
+/// The next-run search: node-cron's `CronTime.getNextDateFrom`, step for step.
+namespace cron
+
+/// The first instant after `from_ms` when `s` fires on `zone`'s clock, in milliseconds. `origin` is
+/// the "now" the search is measured from: luxon takes both its eight-year limit and the offset it
+/// guesses with from it, not from `from_ms`.
+priv fn search_next(s: Schedule, from_ms: i64, origin: Instant, zone: Zone) -> i64 fails { Error } {
+    let from = instant_at(zone, from_ms)?
+    // `fromFormat` reads the year with `yyyy`, so a year with fewer than four digits never parses.
+    if from.wall.year < 1000 {
+        fail Error.InvalidDate
+    }
+    let first = civil_second_ms(from.wall)
+    let limit = plus_years(zone, origin, 8)?
+    // The search walks a wall clock read as if UTC, so it never meets a gap or a fold.
+    let found = loop (wall: i64 = first) {
+        if wall > limit.ts {
+            let current = format_iso(origin.wall, origin.offset, is_fixed(zone))
+            fail Error.NoExecutionDate { zone: zone_text(zone), source: s.source.clone(), current }
+        }
+        let c = civil_at(wall)
+        if !has(s.months.to_u64(), c.month.to_u64()) && s.months != ALL_MONTHS {
+            continue(next_month(c))
+        }
+        let dom = has(s.days_of_month.to_u64(), c.day.to_u64())
+        let dow = has(s.days_of_week.to_u64(), weekday(c).to_u64())
+        // A restricted day-of-month or day-of-week field matches on its own; `*` in one leaves the
+        // other to decide alone.
+        let day_missed = (!dom && s.days_of_month != ALL_DAYS_OF_MONTH && !(dow && s.days_of_week != ALL_DAYS_OF_WEEK))
+            || (!dow && s.days_of_week != ALL_DAYS_OF_WEEK && !(dom && s.days_of_month != ALL_DAYS_OF_MONTH))
+        if day_missed {
+            continue(std.i64.div_floor(wall, MS_PER_DAY) * MS_PER_DAY + MS_PER_DAY)
+        }
+        if !has(s.hours.to_u64(), c.hour.to_u64()) && s.hours != ALL_HOURS {
+            continue(std.i64.div_floor(wall, MS_PER_HOUR) * MS_PER_HOUR + MS_PER_HOUR)
+        }
+        if !has(s.minutes, c.minute.to_u64()) && s.minutes != ALL_MINUTES {
+            continue(std.i64.div_floor(wall, MS_PER_MINUTE) * MS_PER_MINUTE + MS_PER_MINUTE)
+        }
+        // The second the search starts in never counts, so a run is always strictly after `from_ms`.
+        if wall == first || (!has(s.seconds, c.second.to_u64()) && s.seconds != ALL_SECONDS) {
+            continue(wall + MS_PER_SECOND)
+        }
+        break wall
+    }
+    let found_wall = civil_at(found)
+    if found_wall.year > 9999 {
+        // A run in year 10000 or later never comes back from `fromFormat`: node-cron's date is
+        // invalid, and the loop that tests its fields does not end.
+        fail Error.InvalidDate
+    }
+    let expected_hour = found_wall.hour
+    let expected_minute = found_wall.minute
+    // Now the wall clock becomes an instant, which is where a zone's gaps and folds show up.
+    // luxon guesses the offset at "now" in the zone the schedule is searched on.
+    let guess = offset_ms(zone, origin.ts)
+    let date = from_wall(zone, found, guess)?
+    let reference = from_wall(zone, midnight_ms(date.wall.year, 1, 1), guess)?
+    if (expected_hour != date.wall.hour || expected_minute != date.wall.minute) && reference.offset != date.offset {
+        // A skipped wall clock moved forward. Walk back to the minute the clocks jumped.
+        let landed = loop (at: Instant = date) {
+            let prev = shift(zone, at, -MS_PER_MINUTE)?
+            if prev.offset == reference.offset {
+                break at
+            }
+            continue(prev)
+        }
+        return landed.ts
+    }
+    // A repeated wall clock may have resolved to its later occurrence: take the earlier one while it
+    // is still ahead. Each test repeats luxon's own shift, which crosses a fold differently.
+    let hour_test = shift(zone, date, -MS_PER_HOUR)?
+    let two_hour_test = shift(zone, date, -2 * MS_PER_HOUR)?
+    if (hour_test.wall.hour == date.wall.hour || two_hour_test.wall.hour == hour_test.wall.hour) && hour_test.ts > from_ms {
+        date = hour_test
+    }
+    let half_hour_test = shift(zone, date, -30 * MS_PER_MINUTE)?
+    if (half_hour_test.wall.minute == date.wall.minute || hour_test.wall.minute == half_hour_test.wall.minute) && half_hour_test.ts > from_ms {
+        date = half_hour_test
+    }
+    date.ts
+}
+
+/// `1 << v` is set in `mask`.
+@inline
+priv fn has(mask: u64, v: u64) -> bool {
+    (mask >> v) & 1 != 0
+}
+
+/// The first day of the month after the one `c` is in: `plus({ month: 1 })` then `set({ day: 1, hour: 0, minute: 0, second: 0 })`.
+priv fn next_month(c: Civil) -> i64 {
+    if c.month == 12 {
+        midnight_ms(c.year + 1, 1, 1)
+    } else {
+        midnight_ms(c.year, c.month + 1, 1)
+    }
+}
+
+/// How node-cron prints the zone in its no-execution message: the IANA name, or a fixed offset's minutes.
+priv fn zone_text(zone: Zone) -> str {
+    match zone {
+        Zone.Named { name, .. } | Zone.System { name, .. } => name.clone(),
+        Zone.Fixed(minutes) => {
+            let out = ""
+            std.text.push_i64(mut out, minutes)
+            out
+        }
+        Zone.Local { .. } => "\"\"",
+        Zone.UtcSystem { .. } => "0",
+    }
+}

@@ -1,0 +1,495 @@
+/// Expression parsing: the `cron` package's `CronTime._parse` and `_parseField`, quirks included.
+namespace cron
+
+/// Every value a field can hold. A field that sets all of them is an unrestricted `*`.
+const ALL_SECONDS: u64 = 0x0fff_ffff_ffff_ffff
+const ALL_MINUTES: u64 = 0x0fff_ffff_ffff_ffff
+const ALL_HOURS: u32 = 0x00ff_ffff
+const ALL_DAYS_OF_MONTH: u32 = 0xffff_fffe
+const ALL_MONTHS: u16 = 0x1ffe
+const ALL_DAYS_OF_WEEK: u8 = 0x7f
+
+/// Any number this large is past every field limit, and as a step selects the range's first value alone.
+const HUGE: u64 = 1_000_000
+
+const PRESET_NAMES: [str; 9] = [
+    "@yearly", "@monthly", "@weekly", "@daily", "@hourly", "@minutely", "@secondly", "@weekends", "@weekdays",
+]
+const PRESET_FIELDS: [str; 9] = [
+    "0 0 0 1 1 *", "0 0 0 1 * *", "0 0 0 * * 0", "0 0 0 * * *", "0 0 * * * *", "0 * * * * *", "* * * * * *", "0 0 0 * * 0,6",
+    "0 0 0 * * 1-5",
+]
+
+/// The limits of one field and the mask of all its values.
+@derive(Copy)
+priv struct Spec {
+    low: u64
+    high: u64
+}
+
+priv fn spec(unit: Unit) -> Spec {
+    match unit {
+        Unit.Second => Spec { low: 0, high: 59 }
+        Unit.Minute => Spec { low: 0, high: 59 }
+        Unit.Hour => Spec { low: 0, high: 23 }
+        Unit.DayOfMonth => Spec { low: 1, high: 31 }
+        Unit.Month => Spec { low: 1, high: 12 }
+        // 7 is Sunday too, and folds into 0 once the field is read.
+        Unit.DayOfWeek => Spec { low: 0, high: 7 }
+    }
+}
+
+/// The preset the whole expression `b` names, as an index into `PRESET_FIELDS`. `cron` compares after
+/// `toLowerCase()` and before it trims, so the match ignores ASCII case but not surrounding blanks.
+priv fn preset(b: [u8]) -> Option<u64> {
+    for k in 0..PRESET_NAMES.len() {
+        if eq_ignore_ascii_case(b, PRESET_NAMES[k]) {
+            return .Some(k)
+        }
+    }
+    .None
+}
+
+priv fn lower_ascii(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+priv fn eq_ignore_ascii_case(a: [u8], key: str) -> bool {
+    let k: [u8] = key
+    if a.len() != k.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if lower_ascii(a[i]) != k[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// The lowercase ASCII letter at `b[at]`, the byte after it, and whether the letter ends its run.
+/// An ASCII letter is one, and so is the Kelvin sign 'K' (U+212A), the one other character
+/// JavaScript lowercases to a single ASCII letter. 'İ' (U+0130) lowercases to "i" followed by a
+/// combining mark, so its "i" joins any run before it and ends the run there: `aİ` is the run `ai`,
+/// and `İjan` is the runs `i` and `jan`.
+priv fn letter_at(b: [u8], at: u64) -> Option<(u8, u64, bool)> {
+    if at >= b.len() {
+        return .None
+    }
+    let c = b[at]
+    if c >= 'a' && c <= 'z' {
+        return .Some((c, at + 1, false))
+    }
+    if c >= 'A' && c <= 'Z' {
+        return .Some((c + 32, at + 1, false))
+    }
+    if c == 0xe2 && at + 2 < b.len() && b[at + 1] == 0x84 && b[at + 2] == 0xaa {
+        return .Some(('k', at + 3, false))
+    }
+    if c == 0xc4 && at + 1 < b.len() && b[at + 1] == 0xb0 {
+        return .Some(('i', at + 2, true))
+    }
+    .None
+}
+
+/// `count` letters of one run from `at`, the first in the top byte, and the byte after them. `None`
+/// when the run ends before `count` letters.
+priv fn read_letters(b: [u8], at: u64, count: u64) -> Option<(u32, u64)> {
+    let packed: u32 = 0
+    let i = at
+    for k in 0..count {
+        let .Some((c, next, ends)) = letter_at(b, i) else { return .None }
+        packed = (packed << 8) | c.to_u32()
+        i = next
+        if ends && k + 1 < count {
+            return .None
+        }
+    }
+    .Some((packed, i))
+}
+
+/// The month (1..=12) or weekday (0 is Sunday .. 6 is Saturday) a three-letter name stands for.
+priv fn alias_value(packed: u32) -> Option<u64> {
+    match packed {
+        0x6a616e => .Some(1)
+        0x666562 => .Some(2)
+        0x6d6172 => .Some(3)
+        0x617072 => .Some(4)
+        0x6d6179 => .Some(5)
+        0x6a756e => .Some(6)
+        0x6a756c => .Some(7)
+        0x617567 => .Some(8)
+        0x736570 => .Some(9)
+        0x6f6374 => .Some(10)
+        0x6e6f76 => .Some(11)
+        0x646563 => .Some(12)
+        0x73756e => .Some(0)
+        0x6d6f6e => .Some(1)
+        0x747565 => .Some(2)
+        0x776564 => .Some(3)
+        0x746875 => .Some(4)
+        0x667269 => .Some(5)
+        0x736174 => .Some(6)
+        _ => .None
+    }
+}
+
+/// The month or weekday name at `b[at]` and the byte after it.
+priv fn alias_at(b: [u8], at: u64) -> Option<(u64, u64)> {
+    let .Some((packed, next)) = read_letters(b, at, 3) else { return .None }
+    let .Some(value) = alias_value(packed) else { return .None }
+    .Some((value, next))
+}
+
+/// The letters `b[lo..hi]` the way JavaScript lowercases them, for a message.
+priv fn lowercased(b: [u8], lo: u64, hi: u64) -> str {
+    let out = ""
+    let i = lo
+    while i < hi {
+        let .Some((c, next, _)) = letter_at(b, i) else { break }
+        out.push_byte(c)
+        i = next
+    }
+    out
+}
+
+/// Passes when every run of letters splits, three at a time from its start, into month or weekday
+/// names: the only letters `cron` accepts, since it replaces each with a number before splitting
+/// fields. Fails with the first name it rejects.
+priv fn check_aliases(b: [u8]) -> () fails { Error } {
+    let n = b.len()
+    let i: u64 = 0
+    while i < n {
+        if letter_at(b, i) is .Some(_) {
+            let run = i
+            let more = true
+            while more {
+                let .Some((_, next, ends)) = letter_at(b, i) else { break }
+                i = next
+                more = !ends
+            }
+            let at = run
+            while at < i {
+                if alias_at(b, at) is .Some((_, next)) {
+                    at = next
+                } else {
+                    // A name is three letters; a run ends with one to three left over.
+                    let end = match read_letters(b, at, 3) {
+                        .Some((_, next)) => next,
+                        .None => i,
+                    }
+                    fail Error.UnknownAlias { alias: lowercased(b, at, end) }
+                }
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Bytes in the JavaScript `\s` character at `b[at]`, or `0` when there is none. `\s` is Unicode
+/// whitespace plus `\n`, `\r`, `\u2028` and `\u2029`.
+priv fn js_space_len(b: [u8], at: u64) -> u64 {
+    let n = b.len()
+    if at >= n {
+        return 0
+    }
+    let c = b[at]
+    if c == 0x20 || (c >= 0x09 && c <= 0x0d) {
+        return 1
+    }
+    if at + 1 >= n {
+        return 0
+    }
+    if c == 0xc2 {
+        return if b[at + 1] == 0xa0 { 2 } else { 0 }
+    }
+    if at + 2 >= n {
+        return 0
+    }
+    if c == 0xe1 && b[at + 1] == 0x9a && b[at + 2] == 0x80 {
+        return 3
+    }
+    if c == 0xe2 && b[at + 1] == 0x80 && (b[at + 2] <= 0x8a || b[at + 2] == 0xa8 || b[at + 2] == 0xa9 || b[at + 2] == 0xaf) {
+        return 3
+    }
+    if c == 0xe2 && b[at + 1] == 0x81 && b[at + 2] == 0x9f {
+        return 3
+    }
+    if c == 0xe3 && b[at + 1] == 0x80 && b[at + 2] == 0x80 {
+        return 3
+    }
+    if c == 0xef && b[at + 1] == 0xbb && b[at + 2] == 0xbf {
+        return 3
+    }
+    0
+}
+
+/// The fields of `text`: the runs between its JavaScript whitespace, into `starts` and `ends`.
+/// Fails with [[Error.TooManyFields]] past six.
+priv fn split_fields(text: [u8], mut starts: [u64], mut ends: [u64]) -> u64 fails { Error } {
+    let n = text.len()
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let space = js_space_len(text, i)
+        if space > 0 {
+            i += space
+            continue
+        }
+        if count == 6 {
+            fail Error.TooManyFields
+        }
+        starts[count] = i
+        while i < n && js_space_len(text, i) == 0 {
+            i += 1
+        }
+        ends[count] = i
+        count += 1
+    }
+    count
+}
+
+/// Where the comma-separated piece starting at `at` ends: the next `,` before `hi`, or `hi`.
+priv fn piece_end(text: [u8], at: u64, hi: u64) -> u64 {
+    let comma = std.bytes.find_byte(text, at, hi, ',')
+    if comma == hi { hi } else { comma }
+}
+
+/// Sets in `mask` the values the field `text[lo..hi]` selects for `unit`, which is `text` with its
+/// names already checked. A comma ends a piece even at the field's end, so `1,` has an empty piece.
+priv fn parse_field(text: [u8], lo: u64, hi: u64, unit: Unit) -> u64 fails { Error } {
+    let sp = spec(unit)
+    // A `*` anywhere but first in its piece is refused before any value in the field is read.
+    let piece = lo
+    let more = true
+    while more {
+        let end = piece_end(text, piece, hi)
+        let star = std.bytes.find_byte(text, piece, end, '*')
+        if star != end && star != piece {
+            fail Error.InvalidWildcard { field: replaced_text(text, piece, end, false, sp) }
+        }
+        if end >= hi {
+            more = false
+        } else {
+            piece = end + 1
+        }
+    }
+    let mask: u64 = 0
+    let piece = lo
+    let more = true
+    while more {
+        let end = piece_end(text, piece, hi)
+        mask = parse_piece(text, piece, end, lo, hi, unit, sp, mask)?
+        if end >= hi {
+            more = false
+        } else {
+            piece = end + 1
+        }
+    }
+    mask
+}
+
+/// Parses the piece `text[at..end]` of the field `text[field_lo..field_hi]`: `n`, `n-m`, `n/s` or
+/// `n-m/s`, with every `*` standing for `low-high`. Returns `mask` with what it selects set.
+priv fn parse_piece(text: [u8], at: u64, end: u64, field_lo: u64, field_hi: u64, unit: Unit, sp: Spec, mask: u64) -> u64 fails { Error } {
+    if at == end {
+        fail Error.CannotParse { unit }
+    }
+    let lower: u64 = 0
+    let i: u64 = at
+    let upper: Option<u64> = .None
+    if text[at] == '*' {
+        // `cron` writes the range out, so digits or a name after the `*` join the range's end:
+        // `*5` in minutes reads as `0-595`.
+        lower = sp.low
+        let (value, next) = read_number(text, at + 1, end, .Some(sp.high), unit)?
+        upper = .Some(value)
+        i = next
+    } else {
+        let (value, next) = read_number(text, at, end, .None, unit)?
+        lower = value
+        i = next
+        if i < end && text[i] == '-' {
+            let (value, next) = read_number(text, i + 1, end, .None, unit)?
+            upper = .Some(value)
+            i = next
+        }
+    }
+    let stepped = false
+    let step: u64 = 1
+    if i < end && text[i] == '/' {
+        let (value, next) = read_number(text, i + 1, end, .None, unit)?
+        step = value
+        stepped = true
+        i = next
+    }
+    if i != end {
+        fail Error.CannotParse { unit }
+    }
+    if step == 0 {
+        fail Error.StepOfZero { unit }
+    }
+    if upper is .Some(u) && lower > u {
+        fail Error.InvalidRange { unit }
+    }
+    let upper_too_big = match upper {
+        .Some(u) => u > sp.high,
+        .None => false,
+    }
+    // Without a range, a step runs to the field's top, so only the start has to be inside it.
+    let lower_too_big = match upper {
+        .Some(_) => false,
+        .None => lower > sp.high,
+    }
+    if lower < sp.low || upper_too_big || lower_too_big {
+        fail Error.OutOfRange { value: replaced_text(text, field_lo, field_hi, true, sp) }
+    }
+    let lower = std.num.min(std.num.max(sp.low, lower), sp.high)
+    let upper: u64 = match upper {
+        .Some(u) => std.num.min(sp.high, u),
+        .None => if stepped { sp.high } else { lower },
+    }
+    let mask = loop (pointer: u64 = lower, mask: u64 = mask) {
+        let mask = mask | (1u64 << pointer)
+        let next = pointer + step
+        if next > upper {
+            break mask
+        }
+        continue(next, mask)
+    }
+    if unit is Unit.DayOfWeek {
+        // 7 is Sunday too: it sets 0, and bit 7 is dropped so 0..=6 are all there is.
+        let mask = if mask & (1u64 << 7) != 0 && mask & 1 == 0 { mask | 1 } else { mask }
+        mask & ~(1u64 << 7)
+    } else {
+        mask
+    }
+}
+
+/// The number at `text[at..end]`, continuing `head` when there is one: a run of digits in which a
+/// three-letter month or weekday name counts as its number, because `cron` replaces names before it
+/// reads fields, so `1jan` is 11. Past `HUGE` the run is read but no longer grows. Fails when
+/// nothing is read and there is no `head`.
+priv fn read_number(text: [u8], at: u64, end: u64, head: Option<u64>, unit: Unit) -> (u64, u64) fails { Error } {
+    let i = at
+    let value: u64 = head ?? 0
+    let more = true
+    while more {
+        if i < end && is_digit(text[i]) {
+            value = std.num.min(HUGE, value * 10 + (text[i] - '0').to_u64())
+            i += 1
+        } else if i < end && letter_at(text, i) is .Some(_) {
+            let .Some((name, next)) = alias_at(text, i) else { break }
+            value = if name < 10 { std.num.min(HUGE, value * 10 + name) } else { std.num.min(HUGE, value * 100 + name) }
+            i = next
+        } else {
+            more = false
+        }
+    }
+    if i == at && head is .None {
+        fail Error.CannotParse { unit }
+    }
+    (value, i)
+}
+
+/// `text[lo..hi]` with month and weekday names replaced by their numbers, as `cron` does before it
+/// reads a field, and with each `*` as `low-high` when `expand` is set. For messages only.
+priv fn replaced_text(text: [u8], lo: u64, hi: u64, expand: bool, sp: Spec) -> str {
+    let out = ""
+    let i = lo
+    while i < hi {
+        if expand && text[i] == '*' {
+            std.text.push_u64(mut out, sp.low)
+            out.push_byte('-')
+            std.text.push_u64(mut out, sp.high)
+            i += 1
+        } else if alias_at(text, i) is .Some((name, next)) {
+            std.text.push_u64(mut out, name)
+            i = next
+        } else {
+            // Everything else is copied as it is; a run of it is still UTF-8.
+            let run = i
+            while i < hi && !(expand && text[i] == '*') && alias_at(text, i) is .None {
+                i += 1
+            }
+            out.push(std.text.from_utf8_lossy(text[run..i]))
+        }
+    }
+    out
+}
+
+/// Parses `expr`, a preset or five or six fields (`minute hour day-of-month month day-of-week`,
+/// with seconds first when there are six), with the `cron` package's grammar: `*`, lists, closed
+/// ranges, steps, three-letter month and weekday names, `7` for Sunday.
+///
+/// Each field is read on its own; a day that no year has, such as February 31rd, parses and only
+/// fails later, when no run can be found for it.
+pub fn Schedule.parse(expr: str) -> Schedule fails { Error } {
+    let bytes: [u8] = expr
+    let text: [u8] = if preset(bytes) is .Some(k) { PRESET_FIELDS[k] } else { bytes }
+    check_aliases(text)?
+    let starts: [u64; 6] = [0; 6]
+    let ends: [u64; 6] = [0; 6]
+    let count = split_fields(text, mut starts, mut ends)?
+    // Four fields or fewer are read as the last four; five leave the seconds at their default of 0.
+    if count < 5 {
+        fail Error.TooFewFields
+    }
+    let skip = 6 - count
+    let seconds = if skip == 1 { 1 } else { parse_field(text, starts[0], ends[0], Unit.Second)? }
+    let minutes = parse_field(text, starts[1 - skip], ends[1 - skip], Unit.Minute)?
+    let hours = parse_field(text, starts[2 - skip], ends[2 - skip], Unit.Hour)?
+    let days_of_month = parse_field(text, starts[3 - skip], ends[3 - skip], Unit.DayOfMonth)?
+    let months = parse_field(text, starts[4 - skip], ends[4 - skip], Unit.Month)?
+    let days_of_week = parse_field(text, starts[5 - skip], ends[5 - skip], Unit.DayOfWeek)?
+    Schedule {
+        seconds,
+        minutes,
+        hours: hours.to_u32(),
+        days_of_month: days_of_month.to_u32(),
+        months: months.to_u16(),
+        days_of_week: days_of_week.to_u8(),
+        source: expr.clone(),
+    }
+}
+
+/// The expression as `CronTime.toString()` prints it: six fields, each `*` when every value from its
+/// low up to one below its limit is set (so `0-58` prints as `*`), else its values in order.
+pub fn Schedule.to_string(s: Schedule) -> str {
+    let out = ""
+    push_values(mut out, s.seconds, 0, 59)
+    out.push_byte(' ')
+    push_values(mut out, s.minutes, 0, 59)
+    out.push_byte(' ')
+    push_values(mut out, s.hours.to_u64(), 0, 23)
+    out.push_byte(' ')
+    push_values(mut out, s.days_of_month.to_u64(), 1, 31)
+    out.push_byte(' ')
+    push_values(mut out, s.months.to_u64(), 1, 12)
+    out.push_byte(' ')
+    push_values(mut out, s.days_of_week.to_u64(), 0, 6)
+    out
+}
+
+priv fn push_values(mut out: str, mask: u64, low: u64, high: u64) {
+    // `_hasAll` stops one short of the field's limit.
+    let all: u64 = 0
+    for v in low..high {
+        all |= 1u64 << v
+    }
+    if mask & all == all {
+        out.push_byte('*')
+        return
+    }
+    let first = true
+    for v in low..=high {
+        if (mask >> v) & 1 != 0 {
+            if !first {
+                out.push_byte(',')
+            }
+            first = false
+            std.text.push_u64(mut out, v)
+        }
+    }
+}

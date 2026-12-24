@@ -1,0 +1,86 @@
+/// `cron`: the expression handling of the npm `cron` package (version 4) for Blood, with its grammar,
+/// its quirks, its error messages and its daylight-saving behavior. It is what bot agent's scheduler
+/// uses through `sendAt`.
+///
+/// - [[Schedule.parse]] reads a preset or five or six fields into bitmasks; [[validate]] returns the
+///   same as a `Result`.
+/// - [[Schedule.next_from]] gives the first run after a start time on a [[Zone]]'s clock, and
+///   [[Schedule.next_runs]] the first `n` runs. Start times and runs are milliseconds since the Unix
+///   epoch, the unit JavaScript `Date` objects keep and bot agent stores.
+/// - [[Zone.system]] is the machine's own zone, the clock `sendAt` evaluates on when given no zone.
+///
+/// Parsing and the search are pure. Only loading a named zone from the system's zoneinfo directory
+/// and finding the machine's zone need `std.sys.Fs` and `std.sys.Env`. The search reads no clock:
+/// callers pass the start time, so the same call always gives the same run.
+namespace cron
+
+/// A validated expression: for each of its six fields, a bit per value the field allows, and the text
+/// it was parsed from. Build one with [[Schedule.parse]].
+pub struct Schedule {
+    priv seconds: u64
+    priv minutes: u64
+    priv hours: u32
+    priv days_of_month: u32
+    priv months: u16
+    priv days_of_week: u8
+    priv source: str
+}
+
+impl std.Show for Schedule {
+    fn show(s: Self, mut out: str) {
+        out.push(s.to_string())
+    }
+}
+
+/// The text the schedule was parsed from, as `CronTime.source` holds it and its no-run error quotes.
+pub fn Schedule.source(s: Schedule) -> view str {
+    s.source
+}
+
+/// `validateCronExpression`: the schedule `expr` makes, or the error `cron` would throw for it.
+pub fn validate(expr: str) -> Result<Schedule, Error> {
+    try {
+        .Ok(Schedule.parse(expr)?)
+    } catch {
+        e => .Err(e)
+    }
+}
+
+/// The first run after `start_ms` on `zone`'s clock: `CronTime.sendAt()` with `start_ms` as "now",
+/// which is also `getNextDateFrom(start)`. Both are milliseconds since 1970-01-01T00:00:00Z, the
+/// numbers `sendAt(..).toJSDate().getTime()` gives bot agent. The run is strictly after `start_ms`,
+/// never in its own second.
+pub fn Schedule.next_from(s: Schedule, start_ms: i64, zone: Zone) -> i64 fails { Error } {
+    let start = checked_start(start_ms)?
+    let origin = instant_at_clock(zone, start)?
+    search_next(s, start, origin, zone)?
+}
+
+/// The first `count` runs after `start_ms` on `zone`'s clock, in order, in milliseconds:
+/// `sendAt(count)` and `CronJob.nextDates(count)`. Each run is strictly after the one before it.
+pub fn Schedule.next_runs(s: Schedule, start_ms: i64, zone: Zone, count: u64) -> Vec<i64> fails { Error } {
+    let start = checked_start(start_ms)?
+    let origin = instant_at_clock(zone, start)?
+    let runs: Vec<i64> = Vec.with_capacity<i64>(std.num.min(count, 64))
+    let at = start
+    for _ in 0..count {
+        at = search_next(s, at, origin, zone)?
+        runs.push(at)
+    }
+    runs
+}
+
+/// `sendAt(expr)`: the schedule `expr` parsed, then its first run after `start_ms` on `zone`'s
+/// clock, in milliseconds.
+pub fn next_from(expr: str, start_ms: i64, zone: Zone) -> i64 fails { Error } {
+    let schedule = Schedule.parse(expr)?
+    schedule.next_from(start_ms, zone)?
+}
+
+/// A start outside what a JavaScript `Date` covers is the invalid date `cron` refuses.
+priv fn checked_start(start_ms: i64) -> i64 fails { Error } {
+    if start_ms < -MAX_MS || start_ms > MAX_MS {
+        fail Error.InvalidDate
+    }
+    start_ms
+}

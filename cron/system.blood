@@ -1,0 +1,227 @@
+/// Named zones from the system's zoneinfo directory, the zone strings `cron` accepts, and the
+/// machine's own zone.
+namespace cron
+
+/// Where Linux and macOS keep compiled TZif zone files.
+pub const ZONEINFO_DIR: str = "/usr/share/zoneinfo"
+/// The file that holds the machine's zone on Linux and macOS, most often a link into a zoneinfo tree.
+pub const LOCALTIME_PATH: str = "/etc/localtime"
+
+/// The zone `name` from the zoneinfo directory `dir`, following the alias links a zoneinfo tree uses
+/// for older names such as `US/Eastern`. Fails [[Error.InvalidTimezone]] when there is no such zone.
+pub fn Zone.load(dir: str, name: str) -> Zone needs { std.sys.Fs } fails { Error } {
+    let tz = load_tz(dir, name)?
+    Zone.Named { name: name.clone(), tz }
+}
+
+/// The IANA zone `name`, such as `America/New_York`, from [[ZONEINFO_DIR]].
+pub fn Zone.named(name: str) -> Zone needs { std.sys.Fs } fails { Error } {
+    if !intl_known_name(name) {
+        fail Error.InvalidTimezone
+    }
+    Zone.load(ZONEINFO_DIR, name)?
+}
+
+/// The machine's time zone: the clock `sendAt` evaluates on when `cron` is given no zone, which
+/// luxon takes from `Intl.DateTimeFormat().resolvedOptions().timeZone`. It is `TZ` when that names
+/// a zone (a leading `:` dropped), else the zone [[LOCALTIME_PATH]] holds. A `TZ` that is empty or
+/// names no zone, and a missing [[LOCALTIME_PATH]], all give UTC, which is also the clock `sendAt`
+/// falls back to under Bun.
+pub fn Zone.system() -> Zone needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    match machine()? {
+        Machine { name, tz } => Zone.System { name, tz },
+    }
+}
+
+/// The zone a time-zone string names, read as luxon reads it: `utc`, `gmt`, a fixed offset written
+/// `utc+5:30`, `local`, `system` or `default` for the machine's zone, or an IANA name. An empty
+/// string is UTC, as it is for `cron`, which only checks a zone that is not empty.
+/// Fails [[Error.InvalidTimezone]] for anything else.
+pub fn Zone.parse(spec: str) -> Zone needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let b: [u8] = spec
+    if b.is_empty() {
+        match machine()? {
+            Machine { tz, .. } => return Zone.UtcSystem { tz },
+        }
+    }
+    if eq_ignore_ascii_case(b, "utc") || eq_ignore_ascii_case(b, "gmt") {
+        return Zone.utc()
+    }
+    if eq_ignore_ascii_case(b, "local") || eq_ignore_ascii_case(b, "system") || eq_ignore_ascii_case(b, "default") {
+        match machine()? {
+            Machine { tz, .. } => return Zone.Local { tz },
+        }
+    }
+    if fixed_offset(b) is .Some(minutes) {
+        return Zone.Fixed(minutes)
+    }
+    Zone.named(spec)?
+}
+
+/// The fields of the machine's zone: the name `cron` prints, and the TZif rules.
+priv struct Machine {
+    name: str
+    tz: time.TimeZone
+}
+
+/// The machine's zone, resolved from `TZ` or [[LOCALTIME_PATH]], with UTC as the fallback.
+priv fn machine() -> Machine needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let tz = std.sys.Env.var("TZ")
+    if tz is .Some(tz) {
+        if tz.is_empty() {
+            return Machine { name: "UTC", tz: time.TimeZone.utc() }
+        }
+        let name: str = if tz.starts_with(":") { tz[1..].clone() } else { tz.clone() }
+        if intl_known_name(name) {
+            let loaded: Option<time.TimeZone> = try {
+                .Some(load_tz(ZONEINFO_DIR, name)?)
+            } catch {
+                Error.InvalidTimezone => .None,
+                _ => ?,
+            }
+            if loaded is .Some(loaded_tz) {
+                return Machine { name, tz: loaded_tz }
+            }
+        }
+        return Machine { name: "UTC", tz: time.TimeZone.utc() }
+    }
+    localtime_machine()?
+}
+
+/// The zone in [[LOCALTIME_PATH]]. A link names its zone by the `zoneinfo/` path it points at, and
+/// that zone is loaded by name; any other file is read as the zone itself, which keeps the rules
+/// right when a container copied the file. Without either there is UTC.
+priv fn localtime_machine() -> Machine needs { std.sys.Fs } fails { Error } {
+    let target = try {
+        std.sys.Fs.read_link(LOCALTIME_PATH)?
+    } catch {
+        std.sys.IoError { .. } => "",
+    }
+    if linked_zone_name(target) is .Some(name) {
+        if intl_known_name(name) {
+            let linked: Option<time.TimeZone> = try {
+                .Some(load_tz(ZONEINFO_DIR, name)?)
+            } catch {
+                Error.InvalidTimezone => .None,
+                _ => ?,
+            }
+            if linked is .Some(tz) {
+                return Machine { name, tz }
+            }
+        }
+    }
+    let bytes: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded(LOCALTIME_PATH, time.MAX_TZIF_BYTES)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if bytes is .Some(bytes) {
+        let tz: Option<time.TimeZone> = try {
+            .Some(time.TimeZone.parse(bytes.view_of())?)
+        } catch {
+            time.TzError { .. } => .None,
+        }
+        if tz is .Some(tz) {
+            return Machine { name: "Etc/Unknown", tz }
+        }
+    }
+    Machine { name: "UTC", tz: time.TimeZone.utc() }
+}
+
+/// Reads and parses the TZif file for `name` under `dir`.
+priv fn load_tz(dir: str, name: str) -> time.TimeZone needs { std.sys.Fs } fails { Error } {
+    if !time.is_valid_zone_name(name) {
+        fail Error.InvalidTimezone
+    }
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded(std.path.join(dir, name), time.MAX_TZIF_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.InvalidTimezone,
+    }
+    try {
+        time.TimeZone.parse(bytes.view_of())?
+    } catch {
+        time.TzError { .. } => fail Error.InvalidTimezone,
+    }
+}
+
+/// Whether ICU, which luxon asks for zone validity, knows `name`. Its database holds the IANA
+/// zones and their aliases but not the two extra TZif files tzdata ships (`Factory`,
+/// `posixrules`), nor the `posix/` and `right/` variants of a zone tree.
+priv fn intl_known_name(name: str) -> bool {
+    if eq_ignore_ascii_case(name, "factory") || eq_ignore_ascii_case(name, "posixrules") {
+        return false
+    }
+    let b: [u8] = name
+    if starts_with_ignore_ascii_case(b, "posix/") || starts_with_ignore_ascii_case(b, "right/") {
+        return false
+    }
+    true
+}
+
+/// The minutes east of UTC in a luxon fixed-offset string such as `utc+5`, `UTC-05:30` or `utc-0`.
+/// Hours and minutes have no limit but their width: `utc+99:99` is 6039 minutes.
+priv fn fixed_offset(b: [u8]) -> Option<i64> {
+    let n = b.len()
+    if n < 5 || !starts_with_utc(b) || (b[3] != '+' && b[3] != '-') || !is_digit(b[4]) {
+        return .None
+    }
+    let hours: i64 = (b[4] - '0').to_i64()
+    let i: u64 = 5
+    if i < n && is_digit(b[i]) {
+        hours = hours * 10 + (b[i] - '0').to_i64()
+        i += 1
+    }
+    let minutes: i64 = 0
+    if i < n && b[i] == ':' {
+        // Minutes are two digits exactly, or the string is not an offset.
+        if i + 2 >= n || !is_digit(b[i + 1]) || !is_digit(b[i + 2]) {
+            return .None
+        }
+        minutes = (b[i + 1] - '0').to_i64() * 10 + (b[i + 2] - '0').to_i64()
+        i += 3
+    }
+    if i != n {
+        return .None
+    }
+    let total = hours * 60 + minutes
+    .Some(if b[3] == '-' { -total } else { total })
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn starts_with_utc(b: [u8]) -> bool {
+    b.len() >= 3 && lower_ascii(b[0]) == 'u' && lower_ascii(b[1]) == 't' && lower_ascii(b[2]) == 'c'
+}
+
+priv fn starts_with_ignore_ascii_case(b: [u8], prefix: str) -> bool {
+    let p: [u8] = prefix
+    if b.len() < p.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < p.len() {
+        if lower_ascii(b[i]) != lower_ascii(p[i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// The zone name after the last `zoneinfo/` in a link target, which is where zoneinfo trees live.
+priv fn linked_zone_name(target: str) -> Option<str> {
+    let at = try {
+        std.text.rfind(target, "zoneinfo/")?
+    } catch {
+        NotFound {} => return .None,
+    }
+    let name: str = target[at + 9..].clone()
+    if time.is_valid_zone_name(name) {
+        .Some(name)
+    } else {
+        .None
+    }
+}
