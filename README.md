@@ -8,6 +8,19 @@ The port is pure except for loading TZif zone rules from the system's zoneinfo d
 finding the machine's time zone. It takes the start time as an argument instead of reading the
 clock, so the same call always returns the same run.
 
+## Adding to another package
+
+Add the library from its tagged Git repository and lock it:
+
+```sh
+blood pkg add github:sankalpmukim/blood-lib-cron@v0.1.0
+blood pkg lock
+```
+
+`blood pkg add` records the dependency and prints any capability lines needed for zone functions
+that read the system's zoneinfo files or environment. The package is imported under its manifest
+name, `cron` (for example `cron.Schedule.parse` and `cron.next_from`).
+
 ## Usage
 
 Start times and runs are milliseconds since the Unix epoch (`i64`), the unit JavaScript `Date`

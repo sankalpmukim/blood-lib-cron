@@ -147,7 +147,10 @@ priv fn lowercased(b: [u8], lo: u64, hi: u64) -> str {
     let i = lo
     while i < hi {
         let .Some((c, next, _)) = letter_at(b, i) else { break }
-        out.push_byte(c)
+        // `letter_at` only returns ASCII letters (`a`..`z`, `i` or `k`).
+        if c < 0x80 {
+            out.push_byte(c)
+        }
         i = next
     }
     out
@@ -350,20 +353,20 @@ priv fn parse_piece(text: [u8], at: u64, end: u64, field_lo: u64, field_hi: u64,
         .Some(u) => std.num.min(sp.high, u),
         .None => if stepped { sp.high } else { lower },
     }
-    let mask = loop (pointer: u64 = lower, mask: u64 = mask) {
-        let mask = mask | (1u64 << pointer)
+    let bits = loop (pointer: u64 = lower, bits: u64 = mask) {
+        let next_bits = bits | (1u64 << pointer)
         let next = pointer + step
         if next > upper {
-            break mask
+            break next_bits
         }
-        continue(next, mask)
+        continue(next, next_bits)
     }
     if unit is Unit.DayOfWeek {
         // 7 is Sunday too: it sets 0, and bit 7 is dropped so 0..=6 are all there is.
-        let mask = if mask & (1u64 << 7) != 0 && mask & 1 == 0 { mask | 1 } else { mask }
-        mask & ~(1u64 << 7)
+        let folded = if bits & (1u64 << 7) != 0 && bits & 1 == 0 { bits | 1 } else { bits }
+        folded & ~(1u64 << 7)
     } else {
-        mask
+        bits
     }
 }
 

@@ -34,13 +34,14 @@ priv fn next_message(expr: str, start_ms: i64, zone: Zone) -> str {
     }
 }
 
-/// Whether parsing a zone string fails.
-priv fn zone_parse_fails(spec: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+/// Whether parsing a zone string fails with the error luxon raises for a bad zone.
+priv fn zone_parse_fails(spec: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { Error } {
     try {
         let _ = Zone.parse(spec)?
         false
     } catch {
-        _ => true,
+        Error.InvalidTimezone | Error.InvalidUtcOffset => true,
+        _ => ?,
     }
 }
 
@@ -148,17 +149,17 @@ test "zones parse as luxon reads them" { provide { std.sys.Host } {
     assert Zone.parse("utc+99:59")? is Zone.Fixed(5999)
     assert Zone.parse("utc+5")? is Zone.Fixed(300)
     assert Zone.parse("utc-0")? is Zone.Fixed(0)
-    assert zone_parse_fails("utc+100")
-    assert zone_parse_fails("utc+5:3")
+    assert zone_parse_fails("utc+100")?
+    assert zone_parse_fails("utc+5:3")?
     assert Zone.parse("local")? is Zone.Local { .. }
     assert Zone.parse("system")? is Zone.Local { .. }
     assert Zone.parse("default")? is Zone.Local { .. }
     assert Zone.parse("")? is Zone.UtcSystem { .. }
     assert Zone.parse("Asia/Kolkata")? is Zone.Named { .. }
-    assert zone_parse_fails("Factory")
-    assert zone_parse_fails("posixrules")
-    assert zone_parse_fails("posix/Asia/Kolkata")
-    assert zone_parse_fails("Not/A_Zone")
+    assert zone_parse_fails("Factory")?
+    assert zone_parse_fails("posixrules")?
+    assert zone_parse_fails("posix/Asia/Kolkata")?
+    assert zone_parse_fails("Not/A_Zone")?
     let name = Zone.name(Zone.parse("Asia/Kolkata")?)
     assert name is .Some("Asia/Kolkata")
     assert Zone.name(Zone.parse("local")?) is .None

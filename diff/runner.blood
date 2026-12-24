@@ -89,28 +89,36 @@ fn zone_for(spec: str) -> Result<cron.Zone, cron.Error> needs { std.sys.Fs, std.
     }
 }
 
+/// One line of the case file: what to run, where, and from when.
+struct Case {
+    kind: str
+    expr: str
+    zone_spec: str
+    start_text: str
+}
+
 /// What this package answers for one case, in the case file's format: `OK` and a value, or `ERR`
 /// and the message.
-fn evaluate(kind: str, expr: str, zone_spec: str, start_text: str) -> str needs { std.sys.Fs, std.sys.Env } {
-    let zone = match move zone_for(zone_spec) {
+fn evaluate(case: Case) -> str needs { std.sys.Fs, std.sys.Env } {
+    let zone = match move zone_for(case.zone_spec) {
         .Ok(zone) => zone,
         .Err(_) => return "ERR\tInvalid timezone.",
     }
-    let start = std.num.parse_i64(start_text) ?? 0
+    let start = std.num.parse_i64(case.start_text) ?? 0
     let result = try {
-        if kind == "p" {
+        if case.kind == "p" {
             let out = "OK\t"
-            out.push(cron.Schedule.parse(expr)?.to_string())
+            out.push(cron.Schedule.parse(case.expr)?.to_string())
             out
         } else {
             let out = "OK\t"
-            std.text.push_i64(mut out, cron.next_from(expr, start, zone)?)
+            std.text.push_i64(mut out, cron.next_from(case.expr, start, zone)?)
             out
         }
     } catch {
         e => {
             // The case file marks the system zone's name, which Intl and the zoneinfo file can spell differently.
-            let message = if zone_spec == "sys" { sys_marked(cron.Error.message(e), zone) } else { cron.Error.message(e) }
+            let message = if case.zone_spec == "sys" { sys_marked(cron.Error.message(e), zone) } else { cron.Error.message(e) }
             let out = "ERR\t"
             push_escaped(mut out, message)
             out
@@ -140,7 +148,12 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std
         }
         total += 1
         let parts = line.split("\t")
-        let got = evaluate(parts[0], unescaped(parts[1]), unescaped(parts[2]), parts[3])
+        let got = evaluate(Case {
+            kind: parts[0].clone(),
+            expr: unescaped(parts[1]),
+            zone_spec: unescaped(parts[2]),
+            start_text: parts[3].clone(),
+        })
         let want = "${parts[4]}\t${parts[5]}"
         if got != want {
             mismatches += 1

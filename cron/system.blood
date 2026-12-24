@@ -92,21 +92,23 @@ priv fn machine() -> Machine needs { std.sys.Fs, std.sys.Env } fails { Error } {
 /// that zone is loaded by name; any other file is read as the zone itself, which keeps the rules
 /// right when a container copied the file. Without either there is UTC.
 priv fn localtime_machine() -> Machine needs { std.sys.Fs } fails { Error } {
-    let target = try {
-        std.sys.Fs.read_link(LOCALTIME_PATH)?
+    let target: Option<str> = try {
+        .Some(std.sys.Fs.read_link(LOCALTIME_PATH)?)
     } catch {
-        std.sys.IoError { .. } => "",
+        std.sys.IoError { .. } => .None,
     }
-    if linked_zone_name(target) is .Some(name) {
-        if intl_known_name(name) {
-            let linked: Option<time.TimeZone> = try {
-                .Some(load_tz(ZONEINFO_DIR, name)?)
-            } catch {
-                Error.InvalidTimezone => .None,
-                _ => ?,
-            }
-            if linked is .Some(tz) {
-                return Machine { name, tz }
+    if target is .Some(target) {
+        if linked_zone_name(target) is .Some(name) {
+            if intl_known_name(name) {
+                let linked: Option<time.TimeZone> = try {
+                    .Some(load_tz(ZONEINFO_DIR, name)?)
+                } catch {
+                    Error.InvalidTimezone => .None,
+                    _ => ?,
+                }
+                if linked is .Some(tz) {
+                    return Machine { name, tz }
+                }
             }
         }
     }

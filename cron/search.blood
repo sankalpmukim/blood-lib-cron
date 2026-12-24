@@ -16,7 +16,7 @@ priv fn search_next(s: Schedule, from_ms: i64, origin: Instant, zone: Zone) -> i
     let found = loop (wall: i64 = first) {
         if wall > limit.ts {
             let current = format_iso(origin.wall, origin.offset, is_fixed(zone))
-            fail Error.NoExecutionDate { zone: zone_text(zone), source: s.source.clone(), current }
+            fail Error.NoExecutionDate { zone: zone_text(zone), source: Schedule.source(s).to_owned(), current }
         }
         let c = civil_at(wall)
         if !has(s.months.to_u64(), c.month.to_u64()) && s.months != ALL_MONTHS {

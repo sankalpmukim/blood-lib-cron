@@ -51,9 +51,8 @@ pub fn validate(expr: str) -> Result<Schedule, Error> {
 /// numbers `sendAt(..).toJSDate().getTime()` gives bot agent. The run is strictly after `start_ms`,
 /// never in its own second.
 pub fn Schedule.next_from(s: Schedule, start_ms: i64, zone: Zone) -> i64 fails { Error } {
-    let start = checked_start(start_ms)?
-    let origin = instant_at_clock(zone, start)?
-    search_next(s, start, origin, zone)?
+    let runs = s.next_runs(start_ms, zone, 1)?
+    runs[0]
 }
 
 /// The first `count` runs after `start_ms` on `zone`'s clock, in order, in milliseconds:
@@ -73,7 +72,7 @@ pub fn Schedule.next_runs(s: Schedule, start_ms: i64, zone: Zone, count: u64) ->
 /// `sendAt(expr)`: the schedule `expr` parsed, then its first run after `start_ms` on `zone`'s
 /// clock, in milliseconds.
 pub fn next_from(expr: str, start_ms: i64, zone: Zone) -> i64 fails { Error } {
-    let schedule = Schedule.parse(expr)?
+    let schedule = validate(expr)?
     schedule.next_from(start_ms, zone)?
 }
 

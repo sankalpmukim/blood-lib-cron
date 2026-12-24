@@ -62,9 +62,8 @@ priv fn is_fixed(z: Zone) -> bool {
 /// JavaScript `Date` reports, and the empty zone string searches on UTC.
 priv fn offset_ms(zone: Zone, ts_ms: i64) -> i64 {
     match zone {
-        Zone.Fixed(minutes) => minutes * MS_PER_MINUTE,
+        Zone.Fixed(_) | Zone.Local { .. } => Zone.offset_minutes(zone, ts_ms) * MS_PER_MINUTE,
         Zone.Named { tz, .. } | Zone.System { tz, .. } => tz_offset_ms(tz, ts_ms),
-        Zone.Local { tz } => tz_local_offset_ms(tz, ts_ms),
         Zone.UtcSystem { .. } => 0,
     }
 }
